@@ -5,6 +5,7 @@
 //! configuration file. Does not alter legacy `native_execution_qualified: false`
 //! invariants on `/v1/*` or `/v2/fleet` endpoints.
 
+pub mod admiral;
 pub mod authority;
 pub mod baseline;
 pub mod briefs;
@@ -13,13 +14,20 @@ pub mod config;
 pub mod decisions;
 pub mod delivery;
 pub mod executor;
+pub mod host_guard;
 pub mod merge_train;
 pub mod planner;
 pub mod profile;
 pub mod pump;
+pub mod recovery;
 pub mod smoke;
 pub mod verifier;
+pub mod worker_tokens;
 
+pub use admiral::{
+    Admiral, AdmiralError, AdmiralForge, AdmiralOptions, AdmiralTickReport,
+    project_config_to_captain_context,
+};
 pub use authority::{
     DecisionLedger, TrustedLocalLifecycleAuthority, install_trusted_local_authorities,
 };
@@ -33,8 +41,9 @@ pub use captain::{
     Clock, FakeClock, SystemClock,
 };
 pub use config::{
-    HarnessConfig, HarnessConfigError, HostConfig, PoolConfig, ProjectConfig, RolePolicyConfig,
-    RolesConfig, WorkerPermissionMode,
+    HarnessConfig, HarnessConfigError, HostConfig, OverlapPolicy, PoolConfig,
+    ProjectApprovalSetting, ProjectCheckConfig, ProjectConfig, RolePolicyConfig, RolesConfig,
+    WorkerPermissionMode,
 };
 pub use decisions::{CaptainDecision, DecisionError, DecisionJobConfig};
 pub use delivery::{
@@ -43,9 +52,18 @@ pub use delivery::{
 pub use executor::{
     EventPage, ExecError, Executor, LocalExecutor, RunHandle, RunStateSummary, StartRunRequest,
 };
+pub use host_guard::{HostGuard, HostProbe, HostTelemetry, MockHostProbe, SystemHostProbe};
 pub use merge_train::{MergeOutcome, MergeTrain, MergeTrainError};
 pub use planner::{PlannerConfig, PlannerError, PlannerOutcome, PlannerTargetRepo};
 pub use profile::{ExecutionProfile, ResourceProfile};
 pub use pump::{RunExitRecord, StoredEvent};
+pub use recovery::{
+    DEFAULT_GRACEFUL_DRAIN_SECS, LinuxProcProbe, ProcessLivenessProbe, RecoveryError,
+    RecoveryReport, RunPidMetadata, drain_active_runs, parse_linux_proc_starttime,
+    read_linux_proc_starttime, reconcile_startup,
+};
 pub use smoke::{ModelProbeEntry, SmokeError, SmokeOptions, SmokeReport};
 pub use verifier::{ReviewFinding, ReviewVerdict, SealOutcome, VerifiedCandidate, VerifyError};
+pub use worker_tokens::{
+    IssuedWorkerToken, ScopedTokenGuard, WorkerTokenRegistry, WorkerTokenScope,
+};

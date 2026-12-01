@@ -4,11 +4,15 @@
 //! All 64-bit counters and currency amounts serialize as canonical decimal
 //! strings via [`crate::interfaces::DecimalU64`] for exact JavaScript fidelity.
 
+pub mod allocator;
+pub mod api;
 pub mod attempt;
 pub mod lint;
 pub mod order;
 pub mod plan;
 
+pub use allocator::*;
+pub use api::*;
 pub use attempt::*;
 pub use lint::*;
 pub use order::*;

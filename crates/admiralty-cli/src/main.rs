@@ -4,6 +4,7 @@ mod brief;
 mod check_run;
 mod diagnostics;
 mod fleet_ops;
+mod harness_cmd;
 mod live;
 pub mod native_archive;
 pub mod native_install;
@@ -125,6 +126,9 @@ enum Command {
         /// Emit the simulated store snapshot and exit without binding a socket.
         #[arg(long)]
         snapshot_only: bool,
+        /// Include synthetic harness work-order demo state (zero real repos or providers).
+        #[arg(long)]
+        harness: bool,
     },
     /// Report this binary's capabilities and remaining qualification limits.
     Doctor,
@@ -265,6 +269,16 @@ enum Command {
     Order {
         #[command(subcommand)]
         command: order_cmd::OrderCommand,
+    },
+    /// Inspect opt-in harness diagnostics, adapters, host guards, and worktree drift.
+    Harness {
+        #[command(subcommand)]
+        command: harness_cmd::HarnessCommand,
+    },
+    /// Register or inspect harness-managed repositories and linked worktrees.
+    Project {
+        #[command(subcommand)]
+        command: harness_cmd::ProjectCommand,
     },
 }
 
@@ -1008,6 +1022,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             listen,
             assets,
             snapshot_only,
+            harness,
         } => {
             if !listen.ip().is_loopback() {
                 return Err(invalid("demo bind must use a loopback address"));
@@ -1022,11 +1037,22 @@ async fn run(cli: Cli) -> CliResult<()> {
             let directory = private_tempdir("admiralty-isolated-demo-")?;
             let store = Store::open(directory.path().join("demo.sqlite"))?;
             seed_demo(&store)?;
+            let harness_demo = if harness {
+                Some(harness_cmd::seed_harness_demo(&store)?)
+            } else {
+                None
+            };
             eprintln!(
                 "Isolated synthetic demo: no live providers, project authority or acceptance. Temporary state is removed after clean shutdown (SIGINT/SIGTERM)."
             );
             if snapshot_only {
-                print_json(serde_json::to_value(store.snapshot()?)?)?;
+                let mut snapshot_value = serde_json::to_value(store.snapshot()?)?;
+                if let Some(harness_value) = harness_demo
+                    && let Some(obj) = snapshot_value.as_object_mut()
+                {
+                    obj.insert("harness".into(), harness_value);
+                }
+                print_json(snapshot_value)?;
                 drop(store);
             } else {
                 serve(
@@ -1109,6 +1135,12 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "sqlite_online_backup": true, "json_schema_export_and_drift_check": true
                 },
                 "native_execution_qualified": false, "runtime_enabled": false,
+                "harness": {
+                    "opt_in_available": true,
+                    "configured": false,
+                    "execution_profiles": ["trusted_local"],
+                    "requires_flag": "--harness-config"
+                },
                 "embedded_dashboard": admiralty_server::embedded::embedded_dashboard().map(|d| json!({
                     "files": d.files, "bytes": d.bytes, "tree_sha256": d.tree_sha256
                 })),
@@ -1514,6 +1546,12 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Order { command } => {
             tokio::task::spawn_blocking(move || order_cmd::run(command)).await??;
+        }
+        Command::Harness { command } => {
+            tokio::task::spawn_blocking(move || harness_cmd::run_harness(command)).await??;
+        }
+        Command::Project { command } => {
+            tokio::task::spawn_blocking(move || harness_cmd::run_project(command)).await??;
         }
     }
     Ok(())

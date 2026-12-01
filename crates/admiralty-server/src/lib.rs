@@ -995,12 +995,25 @@ pub fn app_with_work_order_routes(
     native_routes: Option<Router>,
     intake: Option<services::work_order_routes::WorkOrderRouteState>,
 ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+    app_with_harness_routes(store, config, native_routes, intake, None)
+}
+
+/// Opt-in autonomous harness composition: mounts `/v2/harness/*` and scoped
+/// per-run worker MCP tool endpoints ONLY when `harness` is `Some(...)`.
+pub fn app_with_harness_routes(
+    store: Store,
+    config: ServerConfig,
+    native_routes: Option<Router>,
+    intake: Option<services::work_order_routes::WorkOrderRouteState>,
+    harness: Option<Arc<admiralty_harness::Admiral>>,
+) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
     let (shutdown, _) = tokio::sync::watch::channel(false);
     app_with_work_order_routes_and_shutdown(
         store,
         config,
         native_routes,
         intake,
+        harness,
         shutdown,
         views::ViewsHub::new(),
     )
@@ -1011,11 +1024,12 @@ fn app_with_work_order_routes_and_shutdown(
     config: ServerConfig,
     native_routes: Option<Router>,
     intake: Option<services::work_order_routes::WorkOrderRouteState>,
+    harness: Option<Arc<admiralty_harness::Admiral>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     views: Arc<views::ViewsHub>,
 ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
-    if config.simulated && (native_routes.is_some() || intake.is_some()) {
-        return Err("demo mode cannot install native command routes".into());
+    if config.simulated && (native_routes.is_some() || intake.is_some() || harness.is_some()) {
+        return Err("demo mode cannot install native command or harness routes".into());
     }
     if !config.listen.ip().is_loopback() {
         return Err("remote bind is not qualified; use a loopback SSH tunnel".into());
@@ -1063,6 +1077,14 @@ fn app_with_work_order_routes_and_shutdown(
     let intake_routes = services::work_order_routes::router(intake).route_layer(
         axum::middleware::from_fn_with_state(state.clone(), intake_private_access_gate),
     );
+    let harness_state = harness.as_ref().map(|admiral| {
+        services::harness_routes::HarnessRouteState::new(
+            Arc::clone(admiral),
+            state.config.token.clone().unwrap_or_default(),
+            state.shutdown.clone(),
+        )
+    });
+    let harness_routes = services::harness_routes::router(harness_state);
     let router = Router::new()
         .merge(model_routes)
         .route("/healthz", get(health))
@@ -1090,7 +1112,12 @@ fn app_with_work_order_routes_and_shutdown(
         .route("/{*path}", get(asset))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state)
-        .nest("/v2/intake", intake_routes);
+        .nest("/v2/intake", intake_routes)
+        .nest("/v2/harness", harness_routes);
+    let router = match harness {
+        Some(admiral) => router.merge(services::harness_routes::worker_tools_router(admiral)),
+        None => router,
+    };
     Ok(match native_routes {
         Some(routes) => router.merge(routes),
         None => router,
@@ -1243,11 +1270,25 @@ pub async fn serve_with_operator_chat(
     intake: Option<services::work_order_routes::WorkOrderRouteState>,
     chat: Option<operator_chat::Configuration>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if config.simulated && chat.is_some() {
-        return Err("demo mode cannot enroll live operator chat targets".into());
+    serve_with_harness(store, config, native_routes, intake, chat, None).await
+}
+
+/// Full server entry point supporting opt-in `trusted_local` harness supervision
+/// and graceful 30s run drain on shutdown.
+pub async fn serve_with_harness(
+    store: Store,
+    config: ServerConfig,
+    native_routes: Option<Router>,
+    intake: Option<services::work_order_routes::WorkOrderRouteState>,
+    chat: Option<operator_chat::Configuration>,
+    harness: Option<Arc<admiralty_harness::Admiral>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if config.simulated && (chat.is_some() || harness.is_some()) {
+        return Err("demo mode cannot enroll live operator chat or harness targets".into());
     }
     let listen = config.listen;
     let native_commands = native_routes.is_some() || intake.is_some();
+    let harness_enabled = harness.is_some();
     let chat_enabled = chat.is_some();
     let chat_source = (!config.simulated).then(|| {
         (
@@ -1262,6 +1303,7 @@ pub async fn serve_with_operator_chat(
         config,
         native_routes,
         intake,
+        harness.clone(),
         shutdown_tx.clone(),
         views.clone(),
     )?;
@@ -1275,7 +1317,9 @@ pub async fn serve_with_operator_chat(
     let app = app
         .layer(axum::middleware::from_fn(access_log))
         .layer(axum::middleware::from_fn(telemetry::observe));
-    let mode = if native_commands {
+    let mode = if harness_enabled {
+        "harness trusted_local enabled; legacy native execution unqualified"
+    } else if native_commands {
         "native commands enabled; execution requires admitted controller"
     } else if chat_enabled {
         "operator chat enabled; native execution disabled"
@@ -1291,6 +1335,9 @@ pub async fn serve_with_operator_chat(
         .field("version", env!("CARGO_PKG_VERSION"))
         .volatile("pid", std::process::id())
         .emit();
+    let admiral_supervisor = harness
+        .as_ref()
+        .map(|adm| Arc::clone(adm).spawn_supervisor(shutdown_tx.subscribe()));
     let summaries = tokio::spawn({
         let mut stop = shutdown_tx.subscribe();
         async move {
@@ -1315,6 +1362,18 @@ pub async fn serve_with_operator_chat(
     // A notification is not a join. Release the updater's Store and any
     // in-flight blocking projection before the demo can remove its database.
     shutdown_tx.send_replace(true);
+    if let Some(supervisor) = admiral_supervisor {
+        let _ = supervisor.await;
+    }
+    if let Some(adm) = harness {
+        let _ = tokio::task::spawn_blocking(move || {
+            admiralty_harness::drain_active_runs(
+                adm.executor(),
+                Duration::from_secs(admiralty_harness::DEFAULT_GRACEFUL_DRAIN_SECS),
+            );
+        })
+        .await;
+    }
     let _ = summaries.await;
     views.shutdown().await?;
     telemetry::emit_summary(SUMMARY_INTERVAL);

@@ -87,6 +87,7 @@ dependencies = [
  "admiralty-runtime",
  "admiralty-store",
  "chrono",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -182,6 +183,7 @@ name = "admiralty-server"
 version = "0.1.0"
 dependencies = [
  "admiralty-core",
+ "admiralty-harness",
  "admiralty-runtime",
  "admiralty-store",
  "admiralty-telemetry",

@@ -245,6 +245,42 @@ impl LocalExecutor {
         *pump_guard = new_pump;
         Ok(())
     }
+
+    /// Lists run IDs currently tracked as running in this executor process.
+    pub fn active_run_ids(&self) -> Vec<String> {
+        let Ok(guard) = self.runs.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter_map(|(id, active)| {
+                let running = active
+                    .shared
+                    .lock()
+                    .ok()
+                    .is_some_and(|st| st.exit_record.is_none());
+                running.then(|| id.clone())
+            })
+            .collect()
+    }
+
+    /// Gracefully stops all active runs within `grace`, returning the drained run IDs.
+    pub fn drain_all(&self, grace: Duration) -> Vec<String> {
+        let active_ids = self.active_run_ids();
+        if active_ids.is_empty() {
+            return Vec::new();
+        }
+        let per_run = grace
+            .checked_div(u32::try_from(active_ids.len()).unwrap_or(1))
+            .unwrap_or(Duration::from_secs(2))
+            .max(Duration::from_secs(2));
+        let mut drained = Vec::with_capacity(active_ids.len());
+        for run_id in active_ids {
+            let _ = self.stop(&run_id, per_run);
+            drained.push(run_id);
+        }
+        drained
+    }
 }
 
 impl Executor for LocalExecutor {
@@ -342,6 +378,15 @@ impl Executor for LocalExecutor {
             .status(&req.run_id)
             .map(|st| st.pid)
             .unwrap_or_default();
+        let _ = crate::recovery::write_run_pid_metadata(
+            &run_dir,
+            &crate::recovery::RunPidMetadata {
+                run_id: req.run_id.clone(),
+                pid,
+                starttime_ticks: crate::recovery::read_linux_proc_starttime(pid),
+                started_utc: started_utc.clone(),
+            },
+        );
 
         let profile = ResourceProfile::for_role(req.role);
         let deadline = req
