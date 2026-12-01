@@ -436,3 +436,11 @@ path = "../../tests/integration/harness_adapter_conformance.rs"
 [[test]]
 name = "harness_worktrees"
 path = "../../tests/integration/harness_worktrees.rs"
+
+[[test]]
+name = "harness_merge_train"
+path = "../../tests/integration/harness_merge_train.rs"
+
+[[test]]
+name = "harness_order_e2e"
+path = "../../tests/integration/harness_order_e2e.rs"

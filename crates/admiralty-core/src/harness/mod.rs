@@ -95,7 +95,7 @@ pub(crate) fn valid_utc_timestamp(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-pub(crate) fn normalize_rel_path(path: &str) -> String {
+pub fn normalize_rel_path(path: &str) -> String {
     let trimmed = path.trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty() {
         ".".to_owned()
