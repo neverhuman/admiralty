@@ -1,0 +1,366 @@
+{
+  "$defs": {
+    "DecimalU64": {
+      "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+      "type": "string"
+    },
+    "HarnessAgentEventPayload": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "session_started",
+              "type": "string"
+            },
+            "observed_model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider_session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider_session_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "text_delta",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "reasoning_delta",
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "summary"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "call_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "tool_started",
+              "type": "string"
+            },
+            "tool_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool_name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "call_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "tool_finished",
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "tool_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool_name",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "approval_requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "description"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "rate_limited",
+              "type": "string"
+            },
+            "retry_after_secs": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cumulative": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "usage_observed",
+              "type": "string"
+            },
+            "usage": {
+              "$ref": "#/$defs/HarnessUsageTotals"
+            }
+          },
+          "required": [
+            "kind",
+            "usage",
+            "cumulative"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "checkpoint",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "completed",
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "failed",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/HarnessRejectReason"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "raw",
+              "type": "string"
+            },
+            "line": {
+              "type": "string"
+            },
+            "stream": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "stream",
+            "line"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HarnessRejectReason": {
+      "enum": [
+        "check_failed",
+        "no_changes",
+        "scope_violation",
+        "merge_conflict",
+        "timeout",
+        "too_large",
+        "contract_wrong",
+        "blocked_question",
+        "provider_quota",
+        "provider_auth",
+        "provider_crash",
+        "infra"
+      ],
+      "type": "string"
+    },
+    "HarnessUsageTotals": {
+      "additionalProperties": false,
+      "properties": {
+        "cached_input_tokens": {
+          "$ref": "#/$defs/DecimalU64"
+        },
+        "cost_known": {
+          "type": "boolean"
+        },
+        "cost_microusd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecimalU64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_tokens": {
+          "$ref": "#/$defs/DecimalU64"
+        },
+        "output_tokens": {
+          "$ref": "#/$defs/DecimalU64"
+        },
+        "reasoning_output_tokens": {
+          "$ref": "#/$defs/DecimalU64"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+        "cost_known"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "observed_utc": {
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/HarnessAgentEventPayload"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "seq": {
+      "$ref": "#/$defs/DecimalU64"
+    }
+  },
+  "required": [
+    "schema_version",
+    "seq",
+    "run_id",
+    "observed_utc",
+    "payload"
+  ],
+  "title": "HarnessAgentEvent",
+  "type": "object"
+}

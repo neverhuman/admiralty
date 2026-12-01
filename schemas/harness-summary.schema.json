@@ -1,0 +1,91 @@
+{
+  "$defs": {
+    "HarnessAdapterProbeStatus": {
+      "enum": [
+        "ready",
+        "unknown_dialect",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "HarnessAdapterSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/HarnessAdapterProbeStatus"
+        }
+      },
+      "required": [
+        "profile_id",
+        "provider",
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "active_attempts": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "active_lanes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "active_orders": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "adapters": {
+      "items": {
+        "$ref": "#/$defs/HarnessAdapterSummary"
+      },
+      "type": "array"
+    },
+    "execution_profile": {
+      "type": "string"
+    },
+    "runtime_enabled": {
+      "type": "boolean"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "execution_profile",
+    "runtime_enabled",
+    "active_orders",
+    "active_attempts",
+    "active_lanes",
+    "adapters"
+  ],
+  "title": "HarnessSummary",
+  "type": "object"
+}

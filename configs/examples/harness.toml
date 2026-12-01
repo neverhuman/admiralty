@@ -1,0 +1,92 @@
+# Example Admiralty Harness configuration (execution_profile = "trusted_local").
+# Copy to a private 0600 file (e.g. ~/.config/admiralty/harness.toml) and adjust paths.
+# Never embed API keys, GitHub tokens, or private keys in this file.
+
+schema_version = 1
+state_dir = "/var/lib/admiralty/harness"
+execution_profile = "trusted_local"
+models_file = "/etc/admiralty/models.json"
+
+[host]
+max_workers = 12
+max_load_percent = 85
+min_free_memory_bytes = 21474836480
+min_free_disk_bytes = 53687091200
+# Remediates F8 (max_tasks: 32 -> EAGAIN) on Linux systemd hosts.
+launch_wrapper = [
+  "systemd-run", "--user", "--scope", "--quiet",
+  "-p", "TasksMax=4096", "-p", "MemoryMax=8G", "--"
+]
+
+[roles.planner]
+models = ["claude-fable-5-2", "gemini-4-neon"]
+effort = "high"
+
+[roles.captain]
+models = ["claude-fable-5-2", "gemini-4-neon"]
+effort = "medium"
+
+[roles.worker]
+start_tier = 0
+max_attempts_per_task = 6
+
+[roles.reviewer]
+prefer_other_vendor = true
+
+[[pools]]
+id = "claude-max"
+max_concurrent = 6
+default_backoff_secs = 1800
+
+[[pools]]
+id = "codex-pro"
+max_concurrent = 8
+default_backoff_secs = 1800
+
+[[projects]]
+id = "admiralty"
+repo = "/home/ubuntu/admiralty"
+base_ref = "origin/main"
+max_active_lanes = 8
+permissions = "workspace_write"
+allow_bypass = false
+approval = "review"
+deliver = "pull_request"
+auto_merge = false
+allowed_providers = ["codex_cli", "claude_cli", "agy_cli", "grok_cli", "opencode_local"]
+protected_paths = [
+  ".github",
+  "Cargo.lock",
+  "pnpm-lock.yaml",
+  "packages/contracts/generated",
+  "schemas"
+]
+test_path_globs = [
+  "crates/",
+  "tests/",
+  "apps/dashboard/src/"
+]
+allowed_check_programs = ["admiralty", "cargo", "pnpm", "git", "grep"]
+snapshot_exclude = ["target/", "node_modules/", "dist/"]
+infra_exit_codes = [126, 127]
+max_task_paths = 12
+on_overlap = "warn"
+
+[[projects.integration_checks]]
+id = "fmt"
+program = "cargo"
+args = ["fmt", "--all", "--", "--check"]
+cwd = "."
+timeout_secs = 300
+
+[[projects.final_checks]]
+id = "matrix"
+program = "pnpm"
+args = ["check"]
+cwd = "."
+timeout_secs = 3600
+
+[projects.env]
+CARGO_BUILD_JOBS = "2"
+CARGO_INCREMENTAL = "0"
+RUSTC_WRAPPER = "sccache"

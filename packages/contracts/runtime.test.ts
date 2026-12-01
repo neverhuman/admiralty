@@ -15,6 +15,9 @@ import { validateTaskContract, validateCoordinationMessage, validateDomainEvent,
   validateDuplicateQuery, validateDuplicatePage, validateCoordinationEnvelopeV2,
   validateTaskAttemptOutcomeLedger, validateAttemptOutcomeProjection, validateExecutionRequirementsV2,
   validateExecutionRequirementsCapsuleBinding, validateTaskInterfaceContractV2,
+  validateHarnessOrderSpec, validateHarnessPlanProposal, validateHarnessOrderRecord,
+  validateHarnessLaneRecord, validateHarnessAttemptRecord, validateHarnessAgentEvent,
+  validateHarnessAttemptVerdict, validateHarnessWorkerHandoff, validateHarnessSummary,
   SUPPORTED_SCHEMA_VERSION, CONTRACT_SCHEMA_FINGERPRINTS } from './generated/validators.mjs';
 
 // The negative cases deliberately reshape fixtures into values that no
@@ -136,7 +139,7 @@ test('standalone package entry has no compiler dependency and exports supported 
   assert.equal(SUPPORTED_SCHEMA_VERSION, 1);
   const generated = path.join(root, 'packages/contracts/generated');
   const runtimeModules = (await readdir(generated)).filter(name => /^validators(?:-[a-z0-9-]+)?\.mjs$/.test(name));
-  assert.equal(runtimeModules.length, 26, 'compatibility entry, shared base and twenty-four separate public roots');
+  assert.equal(runtimeModules.length, 35, 'compatibility entry, shared base and thirty-three separate public roots');
   for (const name of runtimeModules) {
     const source = await readFile(path.join(generated, name), 'utf8');
     assert.doesNotMatch(source, /\brequire\s*\(|\bimport\s|\beval\s*\(|\bnew Function\s*\(/, name);
@@ -268,7 +271,16 @@ const publicValidators: Record<string, Guard> = { Workplan: validateWorkplan, Ve
   TaskAttemptOutcomeLedger: validateTaskAttemptOutcomeLedger, AttemptOutcomeProjection: validateAttemptOutcomeProjection,
   ExecutionRequirementsV2: validateExecutionRequirementsV2,
   ExecutionRequirementsCapsuleBinding: validateExecutionRequirementsCapsuleBinding,
-  TaskInterfaceContractV2: validateTaskInterfaceContractV2 };
+  TaskInterfaceContractV2: validateTaskInterfaceContractV2,
+  HarnessOrderSpec: validateHarnessOrderSpec,
+  HarnessPlanProposal: validateHarnessPlanProposal,
+  HarnessOrderRecord: validateHarnessOrderRecord,
+  HarnessLaneRecord: validateHarnessLaneRecord,
+  HarnessAttemptRecord: validateHarnessAttemptRecord,
+  HarnessAgentEvent: validateHarnessAgentEvent,
+  HarnessAttemptVerdict: validateHarnessAttemptVerdict,
+  HarnessWorkerHandoff: validateHarnessWorkerHandoff,
+  HarnessSummary: validateHarnessSummary };
 
 test('v2 coordination keeps full header identity and precise counters without importing authority', () => {
   const value = structuredClone(publicFixtures.CoordinationEnvelopeV2);
@@ -303,7 +315,7 @@ function rejectUnchanged(validate: Guard, value: unknown): void {
 
 test('public roots share Rust roundtrip fixtures and package guards', async () => {
   const publicApi: Record<string, unknown> = await import('@admiralty/contracts');
-  assert.equal(Object.keys(CONTRACT_SCHEMA_FINGERPRINTS).length, 28);
+  assert.equal(Object.keys(CONTRACT_SCHEMA_FINGERPRINTS).length, 37);
   assert.deepEqual(Object.keys(publicFixtures).sort(), Object.keys(publicValidators).sort());
   for (const [name, validate] of Object.entries(publicValidators)) {
     const fixture = structuredClone(publicFixtures[name]);

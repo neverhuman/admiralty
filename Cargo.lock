@@ -79,6 +79,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "admiralty-harness"
+version = "0.1.0"
+dependencies = [
+ "admiralty-core",
+ "admiralty-runtime",
+ "admiralty-store",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "admiralty-integration-tests"
 version = "0.1.0"
 dependencies = [

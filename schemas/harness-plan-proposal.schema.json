@@ -1,0 +1,348 @@
+{
+  "$defs": {
+    "HarnessBaseExpectation": {
+      "enum": [
+        "any",
+        "pass",
+        "fail"
+      ],
+      "type": "string"
+    },
+    "HarnessDifficulty": {
+      "enum": [
+        "simple",
+        "medium",
+        "hard"
+      ],
+      "type": "string"
+    },
+    "HarnessOpenQuestion": {
+      "additionalProperties": false,
+      "properties": {
+        "blocking": {
+          "type": "boolean"
+        },
+        "default_assumption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "blocking"
+      ],
+      "type": "object"
+    },
+    "HarnessOutcomeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "source_quote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "HarnessPlannedTask": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/HarnessProposedCheck"
+          },
+          "type": "array"
+        },
+        "covers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "criteria": {
+          "items": {
+            "$ref": "#/$defs/HarnessProposedCriterion"
+          },
+          "type": "array"
+        },
+        "cross_project_after": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "difficulty": {
+          "$ref": "#/$defs/HarnessDifficulty"
+        },
+        "forbidden_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/HarnessTaskKind"
+        },
+        "non_goals": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "owned_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "read_first": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "required_capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "review": {
+          "$ref": "#/$defs/HarnessReviewMode"
+        },
+        "size": {
+          "$ref": "#/$defs/HarnessSizeEstimate"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "kind",
+        "project_id",
+        "title",
+        "objective",
+        "non_goals",
+        "owned_paths",
+        "forbidden_paths",
+        "read_first",
+        "depends_on",
+        "cross_project_after",
+        "covers",
+        "criteria",
+        "checks",
+        "difficulty",
+        "size",
+        "required_capabilities",
+        "review"
+      ],
+      "type": "object"
+    },
+    "HarnessProposedCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "on_base": {
+          "$ref": "#/$defs/HarnessBaseExpectation"
+        },
+        "program": {
+          "type": "string"
+        },
+        "timeout_secs": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "program",
+        "args",
+        "cwd",
+        "timeout_secs",
+        "on_base"
+      ],
+      "type": "object"
+    },
+    "HarnessProposedCriterion": {
+      "additionalProperties": false,
+      "properties": {
+        "check_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "check_ids"
+      ],
+      "type": "object"
+    },
+    "HarnessReviewMode": {
+      "enum": [
+        "none",
+        "model"
+      ],
+      "type": "string"
+    },
+    "HarnessSizeEstimate": {
+      "additionalProperties": false,
+      "properties": {
+        "changed_lines": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "files": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "files",
+        "changed_lines"
+      ],
+      "type": "object"
+    },
+    "HarnessTaskKind": {
+      "enum": [
+        "feature",
+        "bugfix",
+        "refactor",
+        "test",
+        "docs",
+        "chore",
+        "conflict_resolution",
+        "integration"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "assumptions": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "base_commits": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "final_checks": {
+      "items": {
+        "$ref": "#/$defs/HarnessProposedCheck"
+      },
+      "type": "array"
+    },
+    "order_id": {
+      "type": "string"
+    },
+    "outcomes": {
+      "items": {
+        "$ref": "#/$defs/HarnessOutcomeSpec"
+      },
+      "type": "array"
+    },
+    "plan_revision": {
+      "format": "uint32",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "questions": {
+      "items": {
+        "$ref": "#/$defs/HarnessOpenQuestion"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tasks": {
+      "items": {
+        "$ref": "#/$defs/HarnessPlannedTask"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "order_id",
+    "plan_revision",
+    "base_commits",
+    "outcomes",
+    "tasks",
+    "final_checks",
+    "assumptions",
+    "questions"
+  ],
+  "title": "HarnessPlanProposal",
+  "type": "object"
+}

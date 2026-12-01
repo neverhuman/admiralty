@@ -52,8 +52,8 @@ name = "codex_round17_p25_p30"
 path = "tests/integration/codex_round17_p25_p30.rs"
 
 [workspace]
-members = [".", "crates/admiralty-core", "crates/admiralty-store", "crates/admiralty-runtime", "crates/admiralty-server", "crates/admiralty-cli", "crates/admiralty-testkit", "crates/admiralty-integration-tests", "crates/admiralty-observe", "crates/admiralty-audit", "crates/admiralty-fleetops", "crates/admiralty-qualify", "crates/admiralty-tools", "crates/admiralty-xtask", "crates/admiralty-telemetry"]
-default-members = [".", "crates/admiralty-core", "crates/admiralty-store", "crates/admiralty-runtime", "crates/admiralty-server", "crates/admiralty-cli", "crates/admiralty-testkit", "crates/admiralty-integration-tests", "crates/admiralty-observe", "crates/admiralty-audit", "crates/admiralty-fleetops", "crates/admiralty-qualify", "crates/admiralty-tools", "crates/admiralty-xtask", "crates/admiralty-telemetry"]
+members = [".", "crates/admiralty-core", "crates/admiralty-store", "crates/admiralty-runtime", "crates/admiralty-harness", "crates/admiralty-server", "crates/admiralty-cli", "crates/admiralty-testkit", "crates/admiralty-integration-tests", "crates/admiralty-observe", "crates/admiralty-audit", "crates/admiralty-fleetops", "crates/admiralty-qualify", "crates/admiralty-tools", "crates/admiralty-xtask", "crates/admiralty-telemetry"]
+default-members = [".", "crates/admiralty-core", "crates/admiralty-store", "crates/admiralty-runtime", "crates/admiralty-harness", "crates/admiralty-server", "crates/admiralty-cli", "crates/admiralty-testkit", "crates/admiralty-integration-tests", "crates/admiralty-observe", "crates/admiralty-audit", "crates/admiralty-fleetops", "crates/admiralty-qualify", "crates/admiralty-tools", "crates/admiralty-xtask", "crates/admiralty-telemetry"]
 resolver = "2"
 
 [workspace.package]
@@ -67,6 +67,7 @@ publish = false
 admiralty-core = { path = "crates/admiralty-core" }
 admiralty-store = { path = "crates/admiralty-store" }
 admiralty-runtime = { path = "crates/admiralty-runtime" }
+admiralty-harness = { path = "crates/admiralty-harness" }
 admiralty-server = { path = "crates/admiralty-server" }
 admiralty-telemetry = { path = "crates/admiralty-telemetry" }
 admiralty-audit = { path = "crates/admiralty-audit" }
