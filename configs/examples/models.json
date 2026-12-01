@@ -57,6 +57,118 @@
       ],
       "task_max_attempts": 2,
       "escalate_to": "gpt-6-luna"
+    },
+    {
+      "id": "claude-planner",
+      "label": "Claude Code (configure before enabling)",
+      "provider": "claude_cli",
+      "provider_model": "claude-fable-5-2",
+      "tier": 2,
+      "enabled": false,
+      "node_id": null,
+      "endpoint": null,
+      "credential_file_ref": null,
+      "max_concurrency": 2,
+      "capabilities": [
+        "coding",
+        "tool_calls",
+        "structured_output"
+      ],
+      "task_max_attempts": 2,
+      "escalate_to": null,
+      "roles": [
+        "planner",
+        "captain",
+        "reviewer"
+      ],
+      "pool": "claude",
+      "effort": "high",
+      "efforts": [
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "id": "agy-planner",
+      "label": "Antigravity AGY (configure before enabling)",
+      "provider": "agy_cli",
+      "provider_model": "gemini-4-neon",
+      "tier": 2,
+      "enabled": false,
+      "node_id": null,
+      "endpoint": null,
+      "credential_file_ref": null,
+      "max_concurrency": 2,
+      "capabilities": [
+        "coding",
+        "tool_calls",
+        "structured_output"
+      ],
+      "task_max_attempts": 2,
+      "escalate_to": null,
+      "roles": [
+        "planner",
+        "captain",
+        "reviewer"
+      ],
+      "pool": "agy",
+      "effort": "high",
+      "efforts": [
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "id": "grok-worker",
+      "label": "Grok Build (configure before enabling)",
+      "provider": "grok_cli",
+      "provider_model": "grok-build-0.1",
+      "tier": 1,
+      "enabled": false,
+      "node_id": null,
+      "endpoint": null,
+      "credential_file_ref": null,
+      "max_concurrency": 4,
+      "capabilities": [
+        "coding",
+        "tool_calls"
+      ],
+      "task_max_attempts": 2,
+      "escalate_to": "claude-planner",
+      "roles": [
+        "worker",
+        "reviewer"
+      ],
+      "pool": "grok",
+      "effort": "medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "id": "opencode-local-worker",
+      "label": "OpenCode Local (configure before enabling)",
+      "provider": "opencode_local",
+      "provider_model": "local/coder",
+      "tier": 0,
+      "enabled": false,
+      "node_id": null,
+      "endpoint": null,
+      "credential_file_ref": null,
+      "max_concurrency": 4,
+      "capabilities": [
+        "coding",
+        "tool_calls"
+      ],
+      "task_max_attempts": 2,
+      "escalate_to": "gpt-6-luna",
+      "roles": [
+        "worker"
+      ],
+      "pool": "local",
+      "effort": "medium"
     }
   ]
 }

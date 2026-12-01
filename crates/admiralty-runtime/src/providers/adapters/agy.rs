@@ -1,0 +1,500 @@
+//! Probe-based Antigravity (`agy`) CLI adapter (`agy -p <bootstrap> --output-format stream-json ...`).
+//!
+//! Handles AGY-specific quirks:
+//! - Sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` so versions do not drift mid-run.
+//! - Avoids `--input-format stream-json`.
+//! - Deduplicates cumulative token snapshots across `step_update` and `result`.
+//! - Inspects the result payload for soft-denied permissions even when exit code is 0.
+
+use crate::{
+    models::Provider,
+    providers::adapter::{
+        AdapterError, AgentLaunchRequest, EventParser, LaunchPlan, LineFramer, ParserSummary,
+        PermissionProfile, ProbeCapabilities, ProbeReport, ProbeRunner, ProbeStatus,
+        ProviderAdapter, SessionMode, UsageTracker, bootstrap_prompt, extract_first_nonempty_line,
+        finalize_launch_plan, help_contains_any, raw_event, text_indicates_auth,
+        text_indicates_permission_denied, text_indicates_quota, truncate_chars,
+        validate_launch_request,
+    },
+    session::OutputStream,
+};
+use admiralty_core::{
+    harness::{HarnessAgentEventPayload, HarnessRejectReason, HarnessUsageTotals},
+    interfaces::DecimalU64,
+};
+use serde_json::Value;
+use std::{collections::BTreeSet, path::Path, time::Duration};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgyAdapter;
+
+impl ProviderAdapter for AgyAdapter {
+    fn provider(&self) -> Provider {
+        Provider::AgyCli
+    }
+
+    fn default_program(&self) -> &'static str {
+        "agy"
+    }
+
+    fn probe_with(
+        &self,
+        program: &Path,
+        timeout: Duration,
+        runner: &dyn ProbeRunner,
+    ) -> ProbeReport {
+        let ver = match runner.run_probe(program, &["--version"], timeout) {
+            Ok(out) => out,
+            Err(err) => {
+                return ProbeReport::unavailable(
+                    Provider::AgyCli,
+                    program.to_path_buf(),
+                    format!("failed to execute --version: {err}"),
+                );
+            }
+        };
+        if ver.exit_code != Some(0) {
+            return ProbeReport::unavailable(
+                Provider::AgyCli,
+                program.to_path_buf(),
+                format!("--version exited with {:?}", ver.exit_code),
+            );
+        }
+        let observed_version = extract_first_nonempty_line(&ver.stdout, &ver.stderr);
+
+        let help = match runner.run_probe(program, &["--help"], timeout) {
+            Ok(out) => out,
+            Err(err) => {
+                return ProbeReport::unavailable(
+                    Provider::AgyCli,
+                    program.to_path_buf(),
+                    format!("failed to execute --help: {err}"),
+                );
+            }
+        };
+        if help.exit_code != Some(0) {
+            return ProbeReport::unavailable(
+                Provider::AgyCli,
+                program.to_path_buf(),
+                format!("--help exited with {:?}", help.exit_code),
+            );
+        }
+        let combined_help = format!("{}\n{}", help.stdout, help.stderr);
+
+        let mut flags = BTreeSet::new();
+        for (canonical, aliases) in [
+            ("--print", &["--print", "-p"][..]),
+            ("--output-format", &["--output-format"][..]),
+            ("--model", &["--model"][..]),
+            ("--effort", &["--effort"][..]),
+            ("--mode", &["--mode"][..]),
+            (
+                "--dangerously-skip-permissions",
+                &["--dangerously-skip-permissions"][..],
+            ),
+            ("--add-dir", &["--add-dir"][..]),
+            ("--json-schema", &["--json-schema"][..]),
+            ("--conversation", &["--conversation", "--resume", "-r"][..]),
+            ("--print-timeout", &["--print-timeout"][..]),
+        ] {
+            if help_contains_any(&combined_help, aliases) {
+                flags.insert(canonical.to_owned());
+            }
+        }
+
+        let has_core = flags.contains("--print")
+            && flags.contains("--output-format")
+            && flags.contains("--model")
+            && flags.contains("--effort");
+        if !has_core {
+            return ProbeReport::unavailable(
+                Provider::AgyCli,
+                program.to_path_buf(),
+                "agy --help missing required flags (-p/--print, --output-format, --model, --effort)",
+            );
+        }
+
+        let mut supported_permissions = BTreeSet::new();
+        supported_permissions.insert(PermissionProfile::ReadOnly);
+        if flags.contains("--mode") {
+            supported_permissions.insert(PermissionProfile::WorkspaceWrite);
+        }
+        if flags.contains("--dangerously-skip-permissions") {
+            supported_permissions.insert(PermissionProfile::Bypass);
+        }
+
+        let known_dialect = observed_version
+            .as_deref()
+            .is_some_and(|v| v.starts_with("1.") || v.to_ascii_lowercase().contains("agy"));
+        let status = if known_dialect {
+            ProbeStatus::Ready
+        } else {
+            ProbeStatus::UnknownDialect
+        };
+
+        let mut notes = Vec::new();
+        if status == ProbeStatus::UnknownDialect {
+            notes.push("unrecognized agy version string; probed flags look compatible".into());
+        }
+
+        ProbeReport {
+            provider: Provider::AgyCli,
+            program: program.to_path_buf(),
+            status,
+            observed_version,
+            capabilities: ProbeCapabilities {
+                stream_json: flags.contains("--output-format"),
+                supports_resume: flags.contains("--conversation"),
+                supports_output_schema: flags.contains("--json-schema"),
+                supports_budget_cap: false,
+                supports_turn_cap: false,
+                supports_mcp_config: false,
+                supported_permissions,
+                detected_flags: flags,
+            },
+            notes,
+        }
+    }
+
+    fn build_launch(
+        &self,
+        req: &AgentLaunchRequest,
+        probe: &ProbeReport,
+    ) -> Result<LaunchPlan, AdapterError> {
+        validate_launch_request(req, probe, Provider::AgyCli)?;
+
+        let prompt = bootstrap_prompt(&req.brief_rel_path);
+        let mut args = vec![
+            "-p".to_owned(),
+            prompt,
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--model".to_owned(),
+            req.model.provider_model.clone(),
+            "--effort".to_owned(),
+            req.effort.clone(),
+        ];
+
+        match req.permissions {
+            PermissionProfile::ReadOnly => {
+                if probe.has_flag("--mode") {
+                    args.push("--mode".to_owned());
+                    args.push("plan".to_owned());
+                }
+            }
+            PermissionProfile::WorkspaceWrite => {
+                args.push("--mode".to_owned());
+                args.push("accept-edits".to_owned());
+            }
+            PermissionProfile::Bypass => {
+                args.push("--dangerously-skip-permissions".to_owned());
+            }
+        }
+
+        if probe.has_flag("--add-dir") {
+            for dir in &req.extra_read_dirs {
+                args.push("--add-dir".to_owned());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(schema) = &req.output_schema_path
+            && probe.has_flag("--json-schema")
+        {
+            args.push("--json-schema".to_owned());
+            args.push(schema.to_string_lossy().into_owned());
+        }
+        if let SessionMode::Resume(session_id) = &req.session {
+            args.push("--conversation".to_owned());
+            args.push(session_id.clone());
+        }
+
+        finalize_launch_plan(
+            req,
+            probe.program.clone(),
+            args,
+            &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+            None,
+            true,
+        )
+    }
+
+    fn parser(&self, _req: &AgentLaunchRequest) -> Box<dyn EventParser> {
+        Box::new(AgyEventParser::default())
+    }
+}
+
+#[derive(Default)]
+struct AgyEventParser {
+    framer: LineFramer,
+    usage: UsageTracker,
+    summary: ParserSummary,
+}
+
+impl AgyEventParser {
+    fn parse_line(
+        &mut self,
+        stream: OutputStream,
+        text: &str,
+        truncated: bool,
+    ) -> Vec<HarnessAgentEventPayload> {
+        if truncated || stream == OutputStream::Stderr {
+            self.inspect_error_text(text);
+            self.summary.raw_events += 1;
+            self.summary.total_events += 1;
+            return vec![raw_event(stream, text)];
+        }
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            self.inspect_error_text(text);
+            self.summary.raw_events += 1;
+            self.summary.total_events += 1;
+            return vec![raw_event(stream, text)];
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            self.summary.raw_events += 1;
+            self.summary.total_events += 1;
+            return vec![raw_event(stream, text)];
+        };
+
+        let mut out = Vec::new();
+        match kind {
+            "init" | "session_started" => {
+                let sid = value
+                    .get("conversation_id")
+                    .or_else(|| value.get("session_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if !sid.is_empty() {
+                    self.summary.provider_session_id = Some(sid.clone());
+                }
+                if let Some(m) = &model {
+                    self.summary.observed_model = Some(m.clone());
+                }
+                out.push(HarnessAgentEventPayload::SessionStarted {
+                    provider_session_id: sid,
+                    observed_model: model,
+                });
+            }
+            "step_update" => {
+                if let Some(u) = value.get("usage") {
+                    let sample = extract_agy_usage(u);
+                    // AGY emits cumulative token snapshots on step_update; deduplicate monotonically.
+                    let delta = self.usage.record(&sample, true);
+                    self.summary.usage = self.usage.totals();
+                    out.push(HarnessAgentEventPayload::UsageObserved {
+                        usage: delta,
+                        cumulative: true,
+                    });
+                }
+                if let Some(t) = value.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    self.summary.final_text = Some(truncate_chars(t, 4096));
+                    out.push(HarnessAgentEventPayload::TextDelta {
+                        text: truncate_chars(t, 4096),
+                    });
+                }
+                if let Some(r) = value.get("thinking").and_then(Value::as_str)
+                    && !r.is_empty()
+                {
+                    out.push(HarnessAgentEventPayload::ReasoningDelta {
+                        summary: truncate_chars(r, 2048),
+                    });
+                }
+                if let Some(tool) = value.get("tool_name").and_then(Value::as_str) {
+                    let call_id = value
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if value.get("status").and_then(Value::as_str) == Some("denied") {
+                        self.summary.saw_permission_denied = true;
+                        out.push(HarnessAgentEventPayload::ApprovalRequested {
+                            description: format!("agy tool soft-denied: {tool}"),
+                        });
+                    } else if let Some(ok) = value.get("ok").and_then(Value::as_bool) {
+                        out.push(HarnessAgentEventPayload::ToolFinished {
+                            tool_name: truncate_chars(tool, 256),
+                            call_id,
+                            ok,
+                        });
+                    } else {
+                        out.push(HarnessAgentEventPayload::ToolStarted {
+                            tool_name: truncate_chars(tool, 256),
+                            call_id,
+                        });
+                    }
+                }
+                if out.is_empty() {
+                    self.summary.raw_events += 1;
+                    out.push(raw_event(stream, text));
+                }
+            }
+            "permission_denied" => {
+                let detail = value
+                    .get("detail")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("agy permission denied")
+                    .to_owned();
+                self.summary.saw_permission_denied = true;
+                self.summary.last_error = Some(truncate_chars(&detail, 1024));
+                out.push(HarnessAgentEventPayload::ApprovalRequested {
+                    description: truncate_chars(&detail, 1024),
+                });
+            }
+            "result" => {
+                if let Some(sid) = value
+                    .get("conversation_id")
+                    .or_else(|| value.get("session_id"))
+                    .and_then(Value::as_str)
+                    && !sid.is_empty()
+                {
+                    self.summary.provider_session_id = Some(sid.to_owned());
+                }
+                if let Some(u) = value.get("usage") {
+                    let sample = extract_agy_usage(u);
+                    let delta = self.usage.record(&sample, true);
+                    self.summary.usage = self.usage.totals();
+                    out.push(HarnessAgentEventPayload::UsageObserved {
+                        usage: delta,
+                        cumulative: true,
+                    });
+                }
+                let denied = value
+                    .get("permission_denied")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || value.get("status").and_then(Value::as_str) == Some("denied");
+                let is_error = value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || value.get("ok").and_then(Value::as_bool) == Some(false);
+                let result_text = value
+                    .get("result")
+                    .or_else(|| value.get("response"))
+                    .or_else(|| value.get("error"))
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_chars(s, 4096));
+                if let Some(t) = &result_text {
+                    self.summary.final_text = Some(t.clone());
+                }
+                if denied {
+                    self.summary.saw_permission_denied = true;
+                    let detail = result_text.unwrap_or_else(|| "agy soft-denied permission".into());
+                    self.summary.last_error = Some(truncate_chars(&detail, 1024));
+                    out.push(HarnessAgentEventPayload::Failed {
+                        reason: HarnessRejectReason::Infra,
+                        detail: truncate_chars(&detail, 1024),
+                    });
+                } else if is_error {
+                    let detail = result_text.unwrap_or_else(|| "agy result error".into());
+                    self.inspect_error_text(&detail);
+                    self.summary.saw_completed_fail = true;
+                    self.summary.last_error = Some(truncate_chars(&detail, 1024));
+                    let reason = if text_indicates_quota(&detail) {
+                        HarnessRejectReason::ProviderQuota
+                    } else if text_indicates_auth(&detail) {
+                        HarnessRejectReason::ProviderAuth
+                    } else {
+                        HarnessRejectReason::ProviderCrash
+                    };
+                    out.push(HarnessAgentEventPayload::Failed {
+                        reason,
+                        detail: truncate_chars(&detail, 1024),
+                    });
+                } else {
+                    self.summary.saw_completed_ok = true;
+                    out.push(HarnessAgentEventPayload::Completed {
+                        ok: true,
+                        summary: result_text,
+                    });
+                }
+            }
+            "error" => {
+                let detail = value
+                    .get("message")
+                    .or_else(|| value.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("agy error")
+                    .to_owned();
+                self.inspect_error_text(&detail);
+                self.summary.saw_completed_fail = true;
+                self.summary.last_error = Some(truncate_chars(&detail, 1024));
+                let reason = if text_indicates_quota(&detail) {
+                    HarnessRejectReason::ProviderQuota
+                } else if text_indicates_auth(&detail) {
+                    HarnessRejectReason::ProviderAuth
+                } else {
+                    HarnessRejectReason::ProviderCrash
+                };
+                out.push(HarnessAgentEventPayload::Failed {
+                    reason,
+                    detail: truncate_chars(&detail, 1024),
+                });
+            }
+            _ => {
+                self.summary.raw_events += 1;
+                out.push(raw_event(stream, text));
+            }
+        }
+        self.summary.total_events += out.len() as u64;
+        out
+    }
+
+    fn inspect_error_text(&mut self, text: &str) {
+        if text_indicates_quota(text) {
+            self.summary.saw_quota_or_rate_limit = true;
+        }
+        if text_indicates_auth(text) {
+            self.summary.saw_auth_error = true;
+        }
+        if text_indicates_permission_denied(text) {
+            self.summary.saw_permission_denied = true;
+        }
+    }
+}
+
+fn extract_agy_usage(u: &Value) -> HarnessUsageTotals {
+    HarnessUsageTotals {
+        input_tokens: DecimalU64::new(u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)),
+        cached_input_tokens: DecimalU64::new(
+            u.get("cache_read_tokens")
+                .or_else(|| u.get("cached_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
+        output_tokens: DecimalU64::new(u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)),
+        reasoning_output_tokens: DecimalU64::new(
+            u.get("thinking_tokens")
+                .or_else(|| u.get("reasoning_output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
+        cost_microusd: None,
+        cost_known: false,
+    }
+}
+
+impl EventParser for AgyEventParser {
+    fn push(&mut self, stream: OutputStream, bytes: &[u8]) -> Vec<HarnessAgentEventPayload> {
+        let lines = self.framer.push(stream, bytes);
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(self.parse_line(line.stream, &line.text, line.truncated));
+        }
+        events
+    }
+
+    fn finish(mut self: Box<Self>) -> ParserSummary {
+        for line in self.framer.flush() {
+            let _ = self.parse_line(line.stream, &line.text, line.truncated);
+        }
+        self.summary.usage = self.usage.totals();
+        self.summary
+    }
+}

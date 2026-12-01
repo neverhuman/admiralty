@@ -12,12 +12,17 @@ use std::{
 pub const MAX_REGISTRY_BYTES: usize = 1024 * 1024;
 pub const MAX_MODELS: usize = 256;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     OpenaiCompatible,
     OpencodeSsh,
     CodexCli,
+    ClaudeCli,
+    AgyCli,
+    GrokCli,
+    OpencodeLocal,
+    Fake,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +44,24 @@ pub struct ModelSpec {
     pub capabilities: BTreeSet<String>,
     pub task_max_attempts: u16,
     pub escalate_to: Option<String>,
+    /// Optional harness routing roles (e.g. `planner`, `captain`, `worker`, `reviewer`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub roles: BTreeSet<String>,
+    /// Optional quota/backoff pool identifier shared across profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Default reasoning effort level passed to the provider adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Allowed reasoning effort levels for this model profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// Optional explicit absolute executable path for local CLI adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<PathBuf>,
+    /// Optional same-or-higher fallback model profile IDs for provider quota/outage routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_profiles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -199,25 +222,74 @@ impl ModelRegistry {
                         ));
                     }
                 }
-                Provider::CodexCli => {
+                Provider::CodexCli
+                | Provider::ClaudeCli
+                | Provider::AgyCli
+                | Provider::GrokCli
+                | Provider::OpencodeLocal
+                | Provider::Fake => {
                     if model.endpoint.is_some() {
                         return Err(invalid(
-                            "codex_cli endpoint must be unset; CLI qualification owns its transport",
+                            "local CLI provider endpoint must be unset; adapter probe owns its transport",
                         ));
                     }
                 }
             }
+            if model.roles.len() > 16
+                || model.roles.iter().any(|value| !identity(value))
+                || model.pool.as_deref().is_some_and(|value| !identity(value))
+                || model
+                    .effort
+                    .as_deref()
+                    .is_some_and(|value| !identity(value))
+                || model.efforts.len() > 16
+                || model.efforts.iter().any(|value| !identity(value))
+                || model.fallback_profiles.len() > 16
+                || model.fallback_profiles.iter().any(|value| !identity(value))
+            {
+                return Err(invalid(
+                    "harness model fields (roles, pool, effort, efforts, fallback_profiles) must be bounded identifiers",
+                ));
+            }
+            if let Some(program) = &model.program {
+                let Some(text) = program.to_str() else {
+                    return Err(invalid("program path must be valid UTF-8"));
+                };
+                if !program.is_absolute()
+                    || text.len() > 4096
+                    || text.chars().any(char::is_control)
+                    || program
+                        .components()
+                        .any(|part| matches!(part, Component::ParentDir))
+                    || program.file_name().is_none()
+                {
+                    return Err(invalid(
+                        "program must be a normalized absolute executable path",
+                    ));
+                }
+            }
+            let program_str = model.program.as_ref().and_then(|p| p.to_str());
             for value in [&model.id, &model.label, &model.provider_model]
                 .into_iter()
                 .chain(model.endpoint.iter())
                 .chain(model.credential_file_ref.iter())
                 .chain(model.node_id.iter())
+                .chain(model.pool.iter())
+                .chain(model.effort.iter())
+                .chain(model.roles.iter())
+                .chain(model.efforts.iter())
+                .chain(model.fallback_profiles.iter())
             {
                 if secret_marker(value) {
                     return Err(invalid(
                         "secret values are forbidden; store credentials outside the registry",
                     ));
                 }
+            }
+            if program_str.is_some_and(secret_marker) {
+                return Err(invalid(
+                    "secret values are forbidden; store credentials outside the registry",
+                ));
             }
         }
         let by_id: BTreeMap<_, _> = self
@@ -226,6 +298,13 @@ impl ModelRegistry {
             .map(|model| (model.id.as_str(), model))
             .collect();
         for model in &self.models {
+            for fallback in &model.fallback_profiles {
+                if fallback == &model.id || !by_id.contains_key(fallback.as_str()) {
+                    return Err(invalid(
+                        "fallback_profiles must reference distinct existing model IDs",
+                    ));
+                }
+            }
             let mut visited = BTreeSet::new();
             let mut current = model;
             while let Some(next) = current.escalate_to.as_deref() {
@@ -649,6 +728,12 @@ mod tests {
             capabilities: BTreeSet::from(["coding".into(), "tool_calls".into()]),
             task_max_attempts: 2,
             escalate_to: next.map(str::to_owned),
+            roles: BTreeSet::new(),
+            pool: None,
+            effort: None,
+            efforts: Vec::new(),
+            program: None,
+            fallback_profiles: Vec::new(),
         }
     }
     fn registry() -> ModelRegistry {

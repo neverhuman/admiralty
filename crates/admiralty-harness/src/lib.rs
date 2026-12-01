@@ -7,7 +7,10 @@
 
 pub mod authority;
 pub mod config;
+pub mod executor;
 pub mod profile;
+pub mod pump;
+pub mod smoke;
 
 pub use authority::{
     DecisionLedger, TrustedLocalLifecycleAuthority, install_trusted_local_authorities,
@@ -16,4 +19,9 @@ pub use config::{
     HarnessConfig, HarnessConfigError, HostConfig, PoolConfig, ProjectConfig, RolePolicyConfig,
     RolesConfig, WorkerPermissionMode,
 };
+pub use executor::{
+    EventPage, ExecError, Executor, LocalExecutor, RunHandle, RunStateSummary, StartRunRequest,
+};
 pub use profile::{ExecutionProfile, ResourceProfile};
+pub use pump::{RunExitRecord, StoredEvent};
+pub use smoke::{ModelProbeEntry, SmokeError, SmokeOptions, SmokeReport};

@@ -50,6 +50,17 @@ describe('private model policy forms and DTOs', () => {
     expect(html).toContain('Never paste a secret or API key'); expect(html).toContain('native execution remains disabled');
     expect(html).not.toContain('type="password"');
   });
+  it('accepts probed local CLI providers while keeping native_execution_qualified false', () => {
+    for (const provider of ['claude_cli', 'agy_cli', 'grok_cli', 'opencode_local'] as const) {
+      const parsed = parseModels({ ...registry(), models: [model({ id: `m-${provider}`, provider })] });
+      expect(parsed.native_execution_qualified).toBe(false);
+      expect(parsed.models[0].provider).toBe(provider);
+      const created = newModel({ ...draft(), id: `new-${provider}`, provider, endpoint: '' }, registry().models);
+      expect(created.provider).toBe(provider);
+      expect(created.endpoint).toBeNull();
+      expect(() => newModel({ ...draft(), id: `bad-${provider}`, provider, endpoint: 'http://127.0.0.1:8000' }, registry().models)).toThrow();
+    }
+  });
 });
 
 describe('model registry authenticated optimistic writes', () => {

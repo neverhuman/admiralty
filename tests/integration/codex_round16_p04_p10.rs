@@ -45,6 +45,12 @@ fn fixture() -> Result<(TaskContract, ModelSpec), Box<dyn Error>> {
         capabilities: BTreeSet::from(["code".into()]),
         task_max_attempts: 1,
         escalate_to: None,
+        roles: BTreeSet::new(),
+        pool: None,
+        effort: None,
+        efforts: Vec::new(),
+        program: None,
+        fallback_profiles: Vec::new(),
     };
     Ok((contract, model))
 }

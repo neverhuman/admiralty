@@ -711,6 +711,12 @@ mod tests {
                 capabilities: BTreeSet::from(["coding".into()]),
                 task_max_attempts: 1,
                 escalate_to: next.map(str::to_owned),
+                roles: BTreeSet::new(),
+                pool: None,
+                effort: None,
+                efforts: Vec::new(),
+                program: None,
+                fallback_profiles: Vec::new(),
             })
             .collect(),
         }
