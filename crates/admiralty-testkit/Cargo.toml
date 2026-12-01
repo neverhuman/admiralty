@@ -448,3 +448,11 @@ path = "../../tests/integration/harness_order_e2e.rs"
 [[test]]
 name = "harness_api_and_admiral"
 path = "../../tests/integration/harness_api_and_admiral.rs"
+
+[[test]]
+name = "harness_seeded_benchmark"
+path = "../../tests/integration/harness_seeded_benchmark.rs"
+
+[[test]]
+name = "harness_hygiene_policy"
+path = "../../tests/integration/harness_hygiene_policy.rs"

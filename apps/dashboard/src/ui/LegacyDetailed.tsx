@@ -69,7 +69,29 @@ export function ProjectDetail({ project, compact = false, initial = false, janku
     {!initial && <SourceSection title="Complete producer project record" value={project.raw} />}
   </article>;
 }
-export function LegacyFleetView({ snapshot, selected = 'all', projects: precomputed }: { snapshot: LegacySnapshot; selected?: string; projects?: ProjectDetailModel[] }) {
+export interface NativeHarnessBridgeSummary {
+  executionProfile: string;
+  activeOrders: number;
+  activeAttempts: number;
+  activeLanes: number;
+  attentionCount: number;
+}
+
+export function NativeHarnessBridgeCard({ summary }: { summary: NativeHarnessBridgeSummary }) {
+  return <section className="panel legacy-side-panel" aria-label="Native harness summary">
+    <h3>Native Harness</h3>
+    <p className="legacy-provenance">Source: native harness ({summary.executionProfile})</p>
+    <dl className="source-data">
+      <div><dt>Active orders</dt><dd>{formatMeasurement(summary.activeOrders)}</dd></div>
+      <div><dt>Active attempts</dt><dd>{formatMeasurement(summary.activeAttempts)}</dd></div>
+      <div><dt>Active lanes</dt><dd>{formatMeasurement(summary.activeLanes)}</dd></div>
+      <div><dt>Attention items</dt><dd>{formatMeasurement(summary.attentionCount)}</dd></div>
+    </dl>
+    <a className="text-button" href={routeHref('orders')}>Open Orders Command Center ↗</a>
+  </section>;
+}
+
+export function LegacyFleetView({ snapshot, selected = 'all', projects: precomputed, harnessSummary = null }: { snapshot: LegacySnapshot; selected?: string; projects?: ProjectDetailModel[]; harnessSummary?: NativeHarnessBridgeSummary | null }) {
   const initial = snapshot.admiralty_delivery === 'initial';
   // The parent already derives project models for its tabs; reuse them.
   const projects = precomputed ?? projectDetails(snapshot), visible = selected === 'all' ? projects : projects.filter(project => project.id === selected);
@@ -80,7 +102,7 @@ export function LegacyFleetView({ snapshot, selected = 'all', projects: precompu
     <div className="legacy-layout">
       <div className="legacy-project-grid">{visible.map(project => <ProjectDetail key={project.id} project={project} compact={selected === 'all'} initial={initial} jankurai={jankuraiFor(snapshot, project.id)} />)}{!visible.length && <div className="loading-card">Selected project is no longer present in this snapshot.</div>}</div>
       <aside className="legacy-side">
-        <a className="text-button" href={routeHref('atlas')}>Open full Fleet Atlas ↗</a><LegacyHierarchy snapshot={snapshot} />
+        <a className="text-button" href={routeHref('atlas')}>Open full Fleet Atlas ↗</a>{harnessSummary && <NativeHarnessBridgeCard summary={harnessSummary} />}<LegacyHierarchy snapshot={snapshot} />
         <TokenEfficiency snapshot={snapshot} />
         <Economics />
         {!initial && <div className="legacy-auxiliary panel legacy-side-panel">
@@ -95,7 +117,7 @@ export function LegacyFleetView({ snapshot, selected = 'all', projects: precompu
     </div>
   </>;
 }
-function LegacyDetailed({ token }: { token?: string }) {
+function LegacyDetailed({ token, harnessSummary = null }: { token?: string; harnessSummary?: NativeHarnessBridgeSummary | null }) {
   const [snapshot, setSnapshot] = useState<LegacySnapshot | null>(null), [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false), [selected, setSelected] = useState('all'), [density, setDensity] = useState<'dense' | 'comfortable'>('dense');
   const [retry, setRetry] = useState(0);
@@ -109,7 +131,7 @@ function LegacyDetailed({ token }: { token?: string }) {
     {error && <div className="error-banner" role="status">{error} {snapshot ? 'Showing the last received snapshot; its original source age is preserved.' : 'No live snapshot has loaded yet.'}</div>}
     {!loaded && <div className="loading-card">Loading detailed producer snapshot…</div>}
     {loaded && !snapshot && <div className="loading-card legacy-empty"><b>No producer feed on this server.</b> Start <code>admiraltyd</code> with <code>--legacy-status-file</code> pointing at the observer's <code>status.json</code> to see project progress here. Native tasks, including the demo's synthetic projects, are in <a href={routeHref('overview')}>Overview</a>.</div>}
-    {snapshot && <LegacyFleetView snapshot={snapshot} selected={selected} projects={projects} />}
+    {snapshot && <LegacyFleetView snapshot={snapshot} selected={selected} projects={projects} harnessSummary={harnessSummary} />}
   </div>;
 }
 

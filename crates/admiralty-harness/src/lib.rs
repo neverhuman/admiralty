@@ -8,6 +8,7 @@
 pub mod admiral;
 pub mod authority;
 pub mod baseline;
+pub mod bench;
 pub mod briefs;
 pub mod captain;
 pub mod config;
@@ -34,6 +35,11 @@ pub use authority::{
 pub use baseline::{
     BaselineCode, BaselineDiagnostic, BaselineError, BaselineProjectContext, BaselineReport,
     PreflightOutcome,
+};
+pub use bench::{
+    BenchError, BenchmarkScorecard, ComparativeArmSpec, ComparativeBenchmarkSpec,
+    ComparativeOrderSpec, ScenarioOutcome, SeededFaultScenarioSpec, SeededSuiteManifest,
+    run_seeded_benchmark,
 };
 pub use briefs::{RenderedBrief, render_planner_brief, render_worker_brief};
 pub use captain::{

@@ -1,0 +1,20 @@
+{
+  "kicker_base": "/var/lib/admiralty/fleet",
+  "monitored_sessions": ["example-worker-a", "example-worker-b"],
+  "peek_all_sessions": ["example-worker-a", "example-worker-b"],
+  "tmp_dir": "/tmp",
+  "probe_models_outdir": "/tmp/admiralty-probe",
+  "probe_models_skip": ["dashboard", "janitor"],
+  "dashboard_runtime": "/var/lib/admiralty/dashboard",
+  "resource_hosts": ["worker-1", "worker-2"],
+  "resource_local_host": "worker-1",
+  "ssh_user": "admiralty",
+  "pr_cooldown_secs": 900,
+  "captains": {
+    "example-app": {
+      "screen": "10001.captain_example_app",
+      "coord_log": "/srv/example-app/COMMS.md",
+      "lock": ""
+    }
+  }
+}

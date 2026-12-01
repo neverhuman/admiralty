@@ -161,12 +161,17 @@ impl Default for FleetConfig {
 }
 
 impl FleetConfig {
-    /// Defaults, then an optional JSON file, then environment overrides.
+    /// Defaults, then an optional JSON file (`--config` or `ADMIRALTY_FLEET_CONFIG`),
+    /// then environment overrides (`ADMIRALTY_KICKER_BASE`, `CDASH_RUNTIME`).
     pub fn load(
         config_file: Option<&Path>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, String> {
-        let mut cfg = match config_file {
+        let env_config = env("ADMIRALTY_FLEET_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let effective_path = config_file.or(env_config.as_deref());
+        let mut cfg = match effective_path {
             Some(path) => {
                 let text = std::fs::read_to_string(path)
                     .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
@@ -267,5 +272,36 @@ mod tests {
 
         std::fs::write(&path, r#"{"bogus": 1}"#).expect("write");
         assert!(FleetConfig::load(Some(&path), &|_| None).is_err());
+    }
+
+    #[test]
+    fn env_fleet_config_replaces_hardcoded_host_and_captain_rosters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("deployment.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "resource_hosts": ["worker-a", "worker-b"],
+                "resource_local_host": "worker-a",
+                "captains": {
+                    "custom": {
+                        "screen": "42.captain_custom",
+                        "coord_log": "/srv/custom/COMMS.md",
+                        "lock": ""
+                    }
+                }
+            }"#,
+        )
+        .expect("write");
+        let path_str = path.to_string_lossy().into_owned();
+        let env = |k: &str| match k {
+            "ADMIRALTY_FLEET_CONFIG" => Some(path_str.clone()),
+            _ => None,
+        };
+        let cfg = FleetConfig::load(None, &env).expect("load via env");
+        assert_eq!(cfg.resource_hosts, ["worker-a", "worker-b"]);
+        assert_eq!(cfg.resource_local_host, "worker-a");
+        assert_eq!(cfg.captains.len(), 1);
+        assert_eq!(cfg.captains["custom"].screen, "42.captain_custom");
     }
 }

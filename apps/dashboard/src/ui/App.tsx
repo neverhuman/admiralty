@@ -94,7 +94,7 @@ function App() {
   const intakeView = view === 'Intake';
   const incidentsView = view === 'Incidents';
   const harnessView = route.name === 'orders' || route.name === 'order' || route.name === 'agents' || route.name === 'worktrees' || route.name === 'attention';
-  const [harnessStatus, setHarnessStatus] = useState<{ active: boolean; profile: string; attentionCount: number }>({ active: false, profile: '', attentionCount: 0 });
+  const [harnessStatus, setHarnessStatus] = useState<{ active: boolean; profile: string; activeOrders: number; activeAttempts: number; activeLanes: number; attentionCount: number }>({ active: false, profile: '', activeOrders: 0, activeAttempts: 0, activeLanes: 0, attentionCount: 0 });
 
   const [hasOpenedIntake, setHasOpenedIntake] = useState(intakeView);
   // Views that never read the native fleet do not hold its event stream open.
@@ -108,7 +108,7 @@ function App() {
   // hiding harness navigation cleanly on 404 without altering legacy observation pages.
   useEffect(() => {
     if (!token && !harnessView) {
-      setHarnessStatus({ active: false, profile: '', attentionCount: 0 });
+      setHarnessStatus({ active: false, profile: '', activeOrders: 0, activeAttempts: 0, activeLanes: 0, attentionCount: 0 });
       return;
     }
     const ac = new AbortController();
@@ -119,23 +119,31 @@ function App() {
     })
       .then(async (res) => {
         if (!res.ok) {
-          if (!ac.signal.aborted) setHarnessStatus({ active: false, profile: '', attentionCount: 0 });
+          if (!ac.signal.aborted) setHarnessStatus({ active: false, profile: '', activeOrders: 0, activeAttempts: 0, activeLanes: 0, attentionCount: 0 });
           return;
         }
         const data = (await res.json()) as {
-          summary?: { execution_profile?: string };
+          summary?: {
+            execution_profile?: string;
+            active_orders?: number;
+            active_attempts?: number;
+            active_lanes?: number;
+          };
           attention_count?: number;
         };
         if (!ac.signal.aborted) {
           setHarnessStatus({
             active: true,
             profile: data.summary?.execution_profile ?? 'trusted_local',
+            activeOrders: typeof data.summary?.active_orders === 'number' ? data.summary.active_orders : 0,
+            activeAttempts: typeof data.summary?.active_attempts === 'number' ? data.summary.active_attempts : 0,
+            activeLanes: typeof data.summary?.active_lanes === 'number' ? data.summary.active_lanes : 0,
             attentionCount: typeof data.attention_count === 'number' ? data.attention_count : 0,
           });
         }
       })
       .catch(() => {
-        if (!ac.signal.aborted) setHarnessStatus({ active: false, profile: '', attentionCount: 0 });
+        if (!ac.signal.aborted) setHarnessStatus({ active: false, profile: '', activeOrders: 0, activeAttempts: 0, activeLanes: 0, attentionCount: 0 });
       });
     return () => ac.abort();
   }, [token, harnessView]);
@@ -223,7 +231,7 @@ function App() {
         {incidentsView && <Suspense fallback={<div role="status">Loading incident history…</div>}><Incidents token={token} /></Suspense>}
         {route.name === 'operations' && <Suspense fallback={<div className="loading-card" role="status">Loading fleet operations…</div>}><Operations token={token || undefined} /></Suspense>}
         {route.name === 'brief' && <Suspense fallback={<div className="loading-card" role="status">Loading agent brief…</div>}><AgentBrief token={token || undefined} onAccess={() => setShowAccess(true)} /></Suspense>}
-        {legacyView && <LegacyDetailed token={token || undefined} />}
+        {legacyView && <LegacyDetailed token={token || undefined} harnessSummary={harnessStatus.active ? { executionProfile: harnessStatus.profile, activeOrders: harnessStatus.activeOrders, activeAttempts: harnessStatus.activeAttempts, activeLanes: harnessStatus.activeLanes, attentionCount: harnessStatus.attentionCount } : null} />}
         {!legacyView && !visualView && !intakeView && !incidentsView && !healthView && !harnessView && fleet?.simulated && <div className="simulation-note">Simulation: these synthetic projects and tasks are separate from the real producer fleet.</div>}
         {!legacyView && !visualView && !modelsView && !commandsView && !intakeView && !incidentsView && !healthView && !harnessView && error && <div className="error-banner" role="status"><span>{connection === 'paused' ? 'Updates paused' : 'Connection issue'}</span><span>{error}{connection === 'reconnecting' ? ' · Reconnecting automatically.' : ''}</span><button className="text-button" onClick={() => setRetry(value => value + 1)}>Retry connection</button></div>}
         {!legacyView && !visualView && !modelsView && !commandsView && !intakeView && !incidentsView && !healthView && !harnessView && !fleet && !error && <div className="loading-card">Connecting to the local native service…</div>}

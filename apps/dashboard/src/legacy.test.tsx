@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { freshness, getLegacy, parseLegacy, projectDetails, hierarchyCaptains, safeHref, watchLegacy } from './legacy';
-import { LegacyFleetView, ProjectDetail } from './ui/LegacyDetailed';
+import { LegacyFleetView, NativeHarnessBridgeCard, ProjectDetail } from './ui/LegacyDetailed';
 
 const snapshot = () => parseLegacy({ generated_utc: '2026-10-18T12:00:00Z', host: 'arbitrary-node', order: ['alpha', 'beta', 'gamma', 'delta'],
   projects: Object.fromEntries(['alpha', 'beta', 'gamma', 'delta'].map(id => [id, { name: `Project ${id}`, total: 10,
@@ -316,5 +316,23 @@ describe('conditional detailed snapshot polling', () => {
     await vi.advanceTimersByTimeAsync(15_001);
     expect(fetcher.mock.calls.map(call => call[0])).toEqual(['/v1/legacy/detail/initial', '/v1/legacy/detail/initial']);
     stop();
+  });
+  it('renders native harness bridge provenance when enabled and omits it when unauthenticated', () => {
+    const legacyHtml = renderToStaticMarkup(<LegacyFleetView snapshot={snapshot()} />);
+    expect(legacyHtml).not.toContain('Source: native harness');
+    const cardHtml = renderToStaticMarkup(
+      <NativeHarnessBridgeCard
+        summary={{
+          executionProfile: 'trusted_local',
+          activeOrders: 2,
+          activeAttempts: 3,
+          activeLanes: 4,
+          attentionCount: 1,
+        }}
+      />,
+    );
+    expect(cardHtml).toContain('Source: native harness (trusted_local)');
+    expect(cardHtml).toContain('Open Orders Command Center');
+    expect(cardHtml).toContain('#/orders');
   });
 });
