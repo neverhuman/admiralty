@@ -320,8 +320,10 @@ it('drives Work Orders, Detail, Agents, Worktrees, and Attention views against a
     await browser.waitForText('Observed: draft');
     await browser.clickButtonByText('Pause');
     await browser.waitForText('Observed: paused');
+    await browser.waitForText('Resume');
     await browser.clickButtonByText('Resume');
     await browser.waitForText('Observed: draft');
+    await browser.waitForText('Pause');
 
     await browser.clickButtonByText('Timeline (0)');
     await browser.waitForText('Operator steering note');

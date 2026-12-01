@@ -1420,6 +1420,7 @@ describe('Admiralty release qualification browser E2E and axe-core accessibility
 
       // 4a. Foreign project via Commands UI must surface 403
       await browser.fillInputByLabel('TaskContract JSON', JSON.stringify(foreignContract, null, 2));
+      await browser.waitForText('Submit pending task (POST /v2/tasks)');
       await browser.clickButtonByText('Submit pending task (POST /v2/tasks)');
       await browser.waitForText('Command rejected (draft & request_id preserved)');
       await browser.waitForText('Task submission failed (403)');
@@ -1484,6 +1485,7 @@ describe('Admiralty release qualification browser E2E and axe-core accessibility
         await browser.waitForText('Live work intake & CAS contract revision · non-dispatching admission boundary');
         await browser.clickButtonByText('Switch to JSON import');
         await browser.fillInputByLabel('TaskContract JSON', JSON.stringify(initialContract, null, 2));
+        await browser.waitForText('Submit pending task (POST /v2/tasks)');
         await browser.clickButtonByText('Submit pending task (POST /v2/tasks)');
         await browser.waitForText('Durable operator command persisted:');
 

@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "suite_id": "admiralty-harness-seeded-v1",
+  "description": "Deterministic offline seeded-fault verification suite (CI) and opt-in comparative benchmark specification.",
+  "offline_seeded_faults": [
+    {
+      "id": "F1_check_failure_rejected",
+      "invariant": "I4",
+      "title": "Failing contract check is never accepted onto integration ref",
+      "expected_reject_reason": "check_failed"
+    },
+    {
+      "id": "F2_scope_violation_rejected",
+      "invariant": "I5",
+      "title": "Worker modification outside owned_paths or inside protected_paths is rejected",
+      "expected_reject_reason": "scope_violation"
+    },
+    {
+      "id": "F3_tree_mutating_check_rejected",
+      "invariant": "I4",
+      "title": "Contract check that mutates the clean verification tree is rejected (tree_mutated_by_check=true)",
+      "expected_reject_reason": "check_failed"
+    },
+    {
+      "id": "F4_two_writer_same_task_prevented",
+      "invariant": "I1",
+      "title": "SQLite partial unique index prevents concurrent active attempts on the same task",
+      "expected_reject_reason": null
+    },
+    {
+      "id": "F5_crash_recovery_preserves_work",
+      "invariant": "I8",
+      "title": "Startup PID reconciliation recovers dead runs without burning coding attempts or losing accepted work",
+      "expected_reject_reason": "infra"
+    },
+    {
+      "id": "F6_idle_zero_launches",
+      "invariant": "I11",
+      "title": "Quiescent orders across 30 simulated minutes produce zero model launches and zero Admiral model turns",
+      "expected_reject_reason": null
+    },
+    {
+      "id": "F7_cross_captain_overlap_serialized",
+      "invariant": "I10",
+      "title": "Concurrent active orders overlapping owned_paths are serialized by Admiral under OverlapPolicy::Serialize",
+      "expected_reject_reason": null
+    },
+    {
+      "id": "F8_pool_backoff_and_recovery",
+      "invariant": "I9",
+      "title": "Exhausted provider pool suppresses dispatch during backoff window and recovers cleanly once FakeClock expires backoff",
+      "expected_reject_reason": null
+    }
+  ],
+  "opt_in_comparative_benchmark": {
+    "opt_in_only": true,
+    "ci_excluded": true,
+    "description": "Opt-in 12-order comparative evaluation (single-agent baseline vs Admiralty c=1, c=3, c=8 with hidden final checks). Never executed automatically in CI.",
+    "arms": [
+      { "id": "single_agent", "concurrency": 1, "harness_enabled": false },
+      { "id": "admiralty_c1", "concurrency": 1, "harness_enabled": true },
+      { "id": "admiralty_c3", "concurrency": 3, "harness_enabled": true },
+      { "id": "admiralty_c8", "concurrency": 8, "harness_enabled": true }
+    ],
+    "orders": [
+      { "id": "bench-core-01", "category": "feature", "task_count_hint": 3, "has_hidden_final_check": true },
+      { "id": "bench-core-02", "category": "feature", "task_count_hint": 5, "has_hidden_final_check": true },
+      { "id": "bench-core-03", "category": "bugfix", "task_count_hint": 2, "has_hidden_final_check": true },
+      { "id": "bench-core-04", "category": "refactor", "task_count_hint": 4, "has_hidden_final_check": true },
+      { "id": "bench-core-05", "category": "concurrency", "task_count_hint": 5, "has_hidden_final_check": true },
+      { "id": "bench-core-06", "category": "api", "task_count_hint": 4, "has_hidden_final_check": true },
+      { "id": "bench-core-07", "category": "storage", "task_count_hint": 3, "has_hidden_final_check": true },
+      { "id": "bench-core-08", "category": "cli", "task_count_hint": 3, "has_hidden_final_check": true },
+      { "id": "bench-core-09", "category": "parser", "task_count_hint": 4, "has_hidden_final_check": true },
+      { "id": "bench-core-10", "category": "security", "task_count_hint": 3, "has_hidden_final_check": true },
+      { "id": "bench-core-11", "category": "ui", "task_count_hint": 4, "has_hidden_final_check": true },
+      { "id": "bench-core-12", "category": "multi_module", "task_count_hint": 6, "has_hidden_final_check": true }
+    ]
+  }
+}

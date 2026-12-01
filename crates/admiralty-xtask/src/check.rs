@@ -117,6 +117,8 @@ pub fn plan(target: &Path, scratch: &Path) -> Vec<Stage> {
             "-p",
             "admiralty-cli",
             "-p",
+            "admiralty-harness",
+            "-p",
             "admiralty-observe",
             "-p",
             "admiralty-qualify",
@@ -819,7 +821,7 @@ mod tests {
         assert_eq!(lines[3], "cargo test --workspace --locked ");
         assert_eq!(
             lines[4],
-            "cargo build -p admiralty-server -p admiralty-cli -p admiralty-observe -p admiralty-qualify --locked "
+            "cargo build -p admiralty-server -p admiralty-cli -p admiralty-harness -p admiralty-observe -p admiralty-qualify --locked "
         );
         assert_eq!(
             lines[5],

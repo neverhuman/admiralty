@@ -202,10 +202,22 @@ impl AuditConfig {
         serde_json::from_value(base).map_err(|e| e.to_string())
     }
 
-    /// Load defaults and apply an optional override file.
+    /// Load defaults and apply an optional override file (`--config` or `ADMIRALTY_AUDIT_CONFIG`).
     pub fn load(path: Option<&Path>) -> Result<Self, String> {
+        Self::load_with_env(path, &|k| std::env::var(k).ok())
+    }
+
+    /// Load defaults and apply an optional override file, falling back to `ADMIRALTY_AUDIT_CONFIG`.
+    pub fn load_with_env(
+        path: Option<&Path>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
         let base = Self::default();
-        match path {
+        let env_path = env("ADMIRALTY_AUDIT_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let effective = path.or(env_path.as_deref());
+        match effective {
             None => Ok(base),
             Some(p) => {
                 let text =
@@ -296,5 +308,40 @@ mod tests {
         assert_eq!(m.hc_dir, "/x");
         assert_eq!(m.kick, c.kick);
         assert!(c.merged(&serde_json::json!({"nope": 1})).is_err());
+    }
+
+    #[test]
+    fn env_audit_config_overrides_host_and_project_rosters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "local_host": "worker-1",
+                "remote_lane_hosts": ["worker-2"],
+                "gpu_hosts": ["worker-1", "worker-2"],
+                "projects": [
+                    {
+                        "name": "example",
+                        "captain": "captain_example",
+                        "log": "/srv/example/COMMS.md",
+                        "repo": "/srv/example",
+                        "gh_repo": "org/example",
+                        "slice": "0-7"
+                    }
+                ]
+            }"#,
+        )
+        .expect("write");
+        let path_str = path.to_string_lossy().into_owned();
+        let env = |k: &str| match k {
+            "ADMIRALTY_AUDIT_CONFIG" => Some(path_str.clone()),
+            _ => None,
+        };
+        let cfg = AuditConfig::load_with_env(None, &env).expect("load via env");
+        assert_eq!(cfg.local_host, "worker-1");
+        assert_eq!(cfg.remote_lane_hosts, ["worker-2"]);
+        assert_eq!(cfg.projects.len(), 1);
+        assert_eq!(cfg.projects[0].name, "example");
     }
 }

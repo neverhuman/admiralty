@@ -25,3 +25,9 @@ allowed_truth_paths = []
 root_paths = ["crates/admiralty-store"]
 migration_paths = ["crates/admiralty-store/migrations"]
 constraint_paths = ["crates/admiralty-store/src"]
+
+[harness]
+composition_paths = ["crates/admiralty-harness"]
+runtime_paths = ["crates/admiralty-runtime"]
+store_sole_writer = "crates/admiralty-store"
+forbidden_harness_imports = ["rusqlite::", "sqlx::", "diesel::"]

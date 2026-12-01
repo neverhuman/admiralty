@@ -15,8 +15,13 @@ purpose = "generated TypeScript/Rust schema drift check (does not itself prove a
 
 [[lane]]
 name = "security"
-command = "bash tools/security-lane.sh"
+command = "cargo xtask security"
 purpose = "fail-closed actionlint, gitleaks, and lockfile/workflow digest proof (full 6-scanner suite remains open)"
+
+[[lane]]
+name = "harness"
+command = "cargo test --locked -p admiralty-core --test harness_allocator && cargo test --locked -p admiralty-harness && cargo test --locked -p admiralty-testkit --test harness_adapter_conformance --test harness_worktrees --test harness_merge_train --test harness_order_e2e --test harness_api_and_admiral --test harness_seeded_benchmark --test harness_hygiene_policy"
+purpose = "offline deterministic autonomous harness contracts, adapters, worktrees, merge train, admiral, seeded faults, and hygiene policy"
 
 [[lane]]
 name = "release"
