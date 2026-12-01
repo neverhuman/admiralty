@@ -37,6 +37,10 @@ pub struct DaemonArgs {
     /// Optional old-port compatibility redirect served by this Rust binary.
     #[arg(long)]
     pub redirect_listen: Option<SocketAddr>,
+    /// Opt-in private autonomous harness configuration (`0600` TOML).
+    /// Enables `/v2/harness/*` routes and the local Admiral supervisor under `trusted_local`.
+    #[arg(long)]
+    pub harness_config: Option<PathBuf>,
 }
 
 /// Validate private inputs, open the Store and serve until SIGINT/SIGTERM.
@@ -60,25 +64,75 @@ pub async fn run(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + Sen
         .as_deref()
         .map(crate::intake_configuration::load_private_intake_configuration)
         .transpose()?;
-    let (store, native_routes, intake_routes) = match args.native_config {
-        Some(path) => {
-            let configured = crate::startup::open_native_services_with_intake(
-                &args.database,
-                &path,
-                &token,
-                intake,
-            )?;
-            (
-                configured.native.store,
-                Some(configured.native.routes),
-                configured.intake,
-            )
-        }
-        None if intake.is_some() => {
-            return Err("intake configuration requires native startup configuration".into());
-        }
-        None => (admiralty_store::Store::open(args.database)?, None, None),
-    };
+    if args.harness_config.is_some() && args.native_config.is_some() {
+        return Err("--harness-config cannot be combined with --native-config".into());
+    }
+    let (store, native_routes, intake_routes, harness_admiral) =
+        match (args.native_config, args.harness_config) {
+            (Some(path), None) => {
+                let configured = crate::startup::open_native_services_with_intake(
+                    &args.database,
+                    &path,
+                    &token,
+                    intake,
+                )?;
+                (
+                    configured.native.store,
+                    Some(configured.native.routes),
+                    configured.intake,
+                    None,
+                )
+            }
+            (None, Some(harness_path)) => {
+                if intake.is_some() {
+                    return Err("intake configuration requires native startup configuration".into());
+                }
+                let cfg = admiralty_harness::HarnessConfig::load_private(&harness_path)?;
+                let boot_store = admiralty_store::Store::open(&args.database)?;
+                let ledger = std::sync::Arc::new(admiralty_harness::DecisionLedger::from_store(
+                    &boot_store,
+                )?);
+                drop(boot_store);
+                let authorities = admiralty_harness::install_trusted_local_authorities(
+                    std::sync::Arc::clone(&ledger),
+                );
+                let store = admiralty_store::Store::open_with_startup_authorities(
+                    &args.database,
+                    authorities,
+                )?;
+                let _recovery = admiralty_harness::reconcile_startup(
+                    &store,
+                    &cfg.state_dir,
+                    &admiralty_harness::LinuxProcProbe,
+                    &chrono::Utc::now().to_rfc3339(),
+                )?;
+                let host_guard = std::sync::Arc::new(admiralty_harness::HostGuard::system(
+                    cfg.host.clone(),
+                    cfg.state_dir.clone(),
+                ));
+                let admiral = std::sync::Arc::new(admiralty_harness::Admiral::from_config(
+                    store.clone(),
+                    ledger,
+                    cfg,
+                    host_guard,
+                    std::sync::Arc::new(admiralty_harness::SystemClock),
+                    admiralty_harness::AdmiralForge::Gh,
+                    admiralty_harness::AdmiralOptions::default(),
+                )?);
+                admiral.sync_configured_projects()?;
+                (store, None, None, Some(admiral))
+            }
+            (None, None) if intake.is_some() => {
+                return Err("intake configuration requires native startup configuration".into());
+            }
+            (None, None) => (
+                admiralty_store::Store::open(args.database)?,
+                None,
+                None,
+                None,
+            ),
+            (Some(_), Some(_)) => unreachable!("checked above"),
+        };
     let legacy = args
         .legacy_status_file
         .map(|status_file| crate::legacy::LegacyConfig {
@@ -94,7 +148,7 @@ pub async fn run(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + Sen
             summary.files, summary.bytes, summary.tree_sha256
         );
     }
-    let primary = crate::serve_with_operator_chat(
+    let primary = crate::serve_with_harness(
         store,
         crate::ServerConfig {
             listen: args.listen,
@@ -107,6 +161,7 @@ pub async fn run(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + Sen
         native_routes,
         intake_routes,
         chat,
+        harness_admiral,
     );
     match args.redirect_listen {
         Some(listen) => tokio::select! {

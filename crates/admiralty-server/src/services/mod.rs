@@ -4,6 +4,7 @@ pub mod controller;
 pub mod coordination;
 pub mod coordination_routing;
 pub mod coordinator;
+pub mod harness_routes;
 pub mod improvement;
 #[cfg(unix)]
 pub mod native_codex_plan;

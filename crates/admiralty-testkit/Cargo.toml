@@ -444,3 +444,7 @@ path = "../../tests/integration/harness_merge_train.rs"
 [[test]]
 name = "harness_order_e2e"
 path = "../../tests/integration/harness_order_e2e.rs"
+
+[[test]]
+name = "harness_api_and_admiral"
+path = "../../tests/integration/harness_api_and_admiral.rs"

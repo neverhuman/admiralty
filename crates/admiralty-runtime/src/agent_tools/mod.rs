@@ -17,6 +17,10 @@ const TOOL_NAMES: &[&str] = &[
     "inbox_application_ack",
     "message_send",
     "inbox_ack_pending",
+    "handoff_submit",
+    "question_ask",
+    "note_add",
+    "dependency_handoff_get",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,6 +90,18 @@ fn fields(
             ],
             &[],
         )),
+        "handoff_submit" => Some((
+            "handoff-submit",
+            &["request_id", "status", "summary"],
+            &["changed_files", "assumptions", "blocking_question", "notes"],
+        )),
+        "question_ask" => Some((
+            "question-ask",
+            &["request_id", "question", "blocking"],
+            &["default_assumption", "context"],
+        )),
+        "note_add" => Some(("note-add", &["request_id", "note"], &["category"])),
+        "dependency_handoff_get" => Some(("dependency-handoff", &["dependency_task_id"], &[])),
         _ => None,
     }
 }
@@ -98,6 +114,9 @@ pub fn tool_catalog() -> Value {
                 "payload" => json!({"type":"object","description":"The versioned CoordinationMessage payload; validated by the native Rust contract.","required":["kind"],"properties":{"kind":{"enum":["task_assigned","question","answer","artifact_ready","handoff"]}}}),
                 "limit" => json!({"type":"integer","minimum":1,"maximum":16}),
                 "max_estimated_tokens" => json!({"type":"integer","minimum":1,"maximum":4096}),
+                "blocking" => json!({"type":"boolean"}),
+                "status" => json!({"type":"string","enum":["done","contract_wrong","too_large","blocked"]}),
+                "changed_files" | "assumptions" | "notes" => json!({"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":1024}}),
                 _ => json!({"type":"string","minLength":1,"maxLength":4096}),
             };
             ((*key).to_owned(), schema)
@@ -107,6 +126,10 @@ pub fn tool_catalog() -> Value {
             "inbox_pending" => "Read a bounded authorized inbox page; retrieve the next page using its exact cursor.",
             "message_send" => "Send a typed message through a preinstalled exact task/recipient route. Preserve request_id for an exact retry; this cannot start or accept a task.",
             "inbox_ack_pending" => "Acknowledge application receipt in your separately granted own inbox. Preserve request_id for exact retries; this does not answer or accept work.",
+            "handoff_submit" => "Submit a structured worker handoff for the active task bound to this run token.",
+            "question_ask" => "Ask a scoped question; non-blocking questions with a default_assumption resolve immediately without pausing the worker.",
+            "note_add" => "Record a bounded operational note attached to the current task run.",
+            "dependency_handoff_get" => "Read the recorded handoff of a declared upstream dependency task.",
             _ => "Record application receipt only; this does not answer a question or grant execution authority."
         },"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }).collect();
@@ -140,6 +163,18 @@ impl ToolCall {
                 }
                 "limit" => value.as_u64().is_some_and(|n| (1..=16).contains(&n)),
                 "max_estimated_tokens" => value.as_u64().is_some_and(|n| (1..=4096).contains(&n)),
+                "blocking" => value.is_boolean(),
+                "status" => value.as_str().is_some_and(|s| {
+                    matches!(s, "done" | "contract_wrong" | "too_large" | "blocked")
+                }),
+                "changed_files" | "assumptions" | "notes" => value.as_array().is_some_and(|arr| {
+                    arr.len() <= 64
+                        && arr.iter().all(|item| {
+                            item.as_str().is_some_and(|s| {
+                                !s.is_empty() && s.len() <= 1024 && !s.contains('\0')
+                            })
+                        })
+                }),
                 _ => value
                     .as_str()
                     .is_some_and(|s| !s.is_empty() && s.len() <= 4096 && !s.contains('\0')),
@@ -171,7 +206,15 @@ impl AgentClient {
     }
     pub fn call(&self, call: &ToolCall) -> io::Result<Value> {
         let endpoint = call.endpoint()?;
-        let mutation = matches!(endpoint, "application-ack" | "send" | "ack-pending");
+        let mutation = matches!(
+            endpoint,
+            "application-ack"
+                | "send"
+                | "ack-pending"
+                | "handoff-submit"
+                | "question-ask"
+                | "note-add"
+        );
         let body = if mutation {
             serde_json::to_vec(&call.arguments)?
         } else {

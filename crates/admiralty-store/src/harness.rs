@@ -205,12 +205,19 @@ pub enum HarnessQuery {
         order_id: String,
         plan_revision: u32,
     },
+    GetLatestPlan {
+        order_id: String,
+    },
     ListLanes {
         order_id: Option<String>,
     },
     ListAttempts {
         order_id: String,
         task_id: Option<TaskId>,
+    },
+    ListActiveAttempts,
+    ListRecentAttempts {
+        limit: usize,
     },
     ListVerdicts {
         order_id: Option<String>,
@@ -221,10 +228,15 @@ pub enum HarnessQuery {
     GetPool {
         pool_id: String,
     },
+    ListPools,
+    ListDecisions {
+        order_id: Option<String>,
+    },
     ListEventsAfter {
         after_seq: u64,
         limit: usize,
     },
+    LatestEventSeq,
     SummaryCounts,
 }
 
@@ -239,7 +251,10 @@ pub enum HarnessQueryResult {
     Verdicts(Vec<HarnessAttemptVerdict>),
     MergeQueue(Vec<HarnessMergeEntry>),
     Pool(Option<HarnessPoolRow>),
+    Pools(Vec<HarnessPoolRow>),
+    Decisions(Vec<HarnessDecisionRow>),
     Events(Vec<HarnessEventRow>),
+    LatestEventSeq(DecimalU64),
     SummaryCounts(HarnessSummaryCounts),
 }
 
@@ -1081,6 +1096,21 @@ pub(crate) fn query(conn: &Connection, query: &HarnessQuery) -> Result<HarnessQu
             };
             Ok(HarnessQueryResult::Plan(plan))
         }
+        HarnessQuery::GetLatestPlan { order_id } => {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT proposal_json, approved FROM harness_plans
+                     WHERE order_id = ?1 ORDER BY plan_revision DESC LIMIT 1",
+                    [order_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let plan = match row {
+                Some((json, approved)) => Some((serde_json::from_str(&json)?, approved != 0)),
+                None => None,
+            };
+            Ok(HarnessQueryResult::Plan(plan))
+        }
         HarnessQuery::ListLanes { order_id } => {
             let jsons: Vec<String> = match order_id {
                 Some(oid) => {
@@ -1123,6 +1153,37 @@ pub(crate) fn query(conn: &Connection, query: &HarnessQuery) -> Result<HarnessQu
                         .collect::<std::result::Result<Vec<_>, _>>()?
                 }
             };
+            let mut attempts = Vec::with_capacity(jsons.len());
+            for json in jsons {
+                attempts.push(serde_json::from_str(&json)?);
+            }
+            Ok(HarnessQueryResult::Attempts(attempts))
+        }
+        HarnessQuery::ListActiveAttempts => {
+            let mut stmt = conn.prepare(
+                "SELECT record_json FROM harness_attempts
+                 WHERE state IN ('queued', 'preparing', 'running', 'exited', 'verifying')
+                 ORDER BY started_utc ASC, attempt_id ASC",
+            )?;
+            let jsons: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut attempts = Vec::with_capacity(jsons.len());
+            for json in jsons {
+                attempts.push(serde_json::from_str(&json)?);
+            }
+            Ok(HarnessQueryResult::Attempts(attempts))
+        }
+        HarnessQuery::ListRecentAttempts { limit } => {
+            let capped = i64::try_from((*limit).clamp(1, MAX_HARNESS_EVENTS_PAGE))
+                .unwrap_or(MAX_HARNESS_EVENTS_PAGE as i64);
+            let mut stmt = conn.prepare(
+                "SELECT record_json FROM harness_attempts
+                 ORDER BY started_utc DESC, attempt_id DESC LIMIT ?1",
+            )?;
+            let jsons: Vec<String> = stmt
+                .query_map(params![capped], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut attempts = Vec::with_capacity(jsons.len());
             for json in jsons {
                 attempts.push(serde_json::from_str(&json)?);
@@ -1237,6 +1298,115 @@ pub(crate) fn query(conn: &Connection, query: &HarnessQuery) -> Result<HarnessQu
                 None => None,
             };
             Ok(HarnessQueryResult::Pool(pool))
+        }
+        HarnessQuery::ListPools => {
+            type PoolTuple = (String, Option<String>, i64, i64, Option<String>, String);
+            let mut stmt = conn.prepare(
+                "SELECT pool_id, exhausted_until_utc, backoff_secs, failure_count, last_reason, updated_utc
+                 FROM harness_pools ORDER BY pool_id ASC",
+            )?;
+            let rows: Vec<PoolTuple> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut pools = Vec::with_capacity(rows.len());
+            for (
+                pool_id,
+                exhausted_until_utc,
+                backoff_secs,
+                failure_count,
+                last_reason,
+                updated_utc,
+            ) in rows
+            {
+                pools.push(HarnessPoolRow {
+                    pool_id,
+                    exhausted_until_utc,
+                    backoff_secs: u32::try_from(backoff_secs)
+                        .map_err(|_| StoreError::Invalid("invalid backoff_secs".into()))?,
+                    failure_count: u32::try_from(failure_count)
+                        .map_err(|_| StoreError::Invalid("invalid failure_count".into()))?,
+                    last_reason,
+                    updated_utc,
+                });
+            }
+            Ok(HarnessQueryResult::Pools(pools))
+        }
+        HarnessQuery::ListDecisions { order_id } => {
+            type DecisionTuple = (String, String, Option<String>, String, String, String);
+            let rows: Vec<DecisionTuple> = match order_id {
+                Some(oid) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT decision_id, order_id, task_id, kind, payload_json, decided_utc
+                         FROM harness_decisions WHERE order_id = ?1
+                         ORDER BY decided_utc ASC, decision_id ASC",
+                    )?;
+                    stmt.query_map([oid], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT decision_id, order_id, task_id, kind, payload_json, decided_utc
+                         FROM harness_decisions ORDER BY decided_utc ASC, decision_id ASC",
+                    )?;
+                    stmt.query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                }
+            };
+            let mut decisions = Vec::with_capacity(rows.len());
+            for (decision_id, oid, tid, kind, payload_json, decided_utc) in rows {
+                let task_id = tid
+                    .map(|raw| {
+                        TaskId::new(raw)
+                            .map_err(|_| StoreError::Invalid("invalid decision task_id".into()))
+                    })
+                    .transpose()?;
+                decisions.push(HarnessDecisionRow {
+                    decision_id,
+                    order_id: oid,
+                    task_id,
+                    kind,
+                    payload_json,
+                    decided_utc,
+                });
+            }
+            Ok(HarnessQueryResult::Decisions(decisions))
+        }
+        HarnessQuery::LatestEventSeq => {
+            let max_seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM harness_events",
+                [],
+                |r| r.get(0),
+            )?;
+            let seq = u64::try_from(max_seq)
+                .map_err(|_| StoreError::Invalid("negative harness event seq".into()))?;
+            Ok(HarnessQueryResult::LatestEventSeq(DecimalU64::new(seq)))
         }
         HarnessQuery::ListEventsAfter { after_seq, limit } => {
             let after = i64::try_from(*after_seq)

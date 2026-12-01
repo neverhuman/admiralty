@@ -10,6 +10,7 @@ name = "admiraltyd"
 path = "src/main.rs"
 [dependencies]
 admiralty-core.workspace = true
+admiralty-harness.workspace = true
 admiralty-runtime.workspace = true
 admiralty-store.workspace = true
 admiralty-telemetry.workspace = true
