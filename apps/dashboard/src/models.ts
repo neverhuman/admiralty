@@ -1,7 +1,19 @@
 import { ApiError, readBoundedJson } from './api';
 import { assertBoundedJson } from './jsonBounds';
 
-export type Provider = 'openai_compatible' | 'opencode_ssh' | 'codex_cli';
+export type Provider = 'openai_compatible' | 'opencode_ssh' | 'codex_cli' | 'claude_cli' | 'agy_cli' | 'grok_cli' | 'opencode_local' | 'fake';
+const SUPPORTED_PROVIDERS: readonly string[] = [
+  'openai_compatible',
+  'opencode_ssh',
+  'codex_cli',
+  'claude_cli',
+  'agy_cli',
+  'grok_cli',
+  'opencode_local',
+  'fake',
+];
+export const isLocalCliProvider = (provider: Provider): boolean =>
+  provider !== 'openai_compatible' && provider !== 'opencode_ssh';
 export type PublicModel = { id: string; label: string; provider: Provider; provider_model: string; tier: number; enabled: boolean; node_id: string | null;
   max_concurrency: number; capabilities: string[]; task_max_attempts: number; escalate_to: string | null; usage_cost: { status: 'unknown' } };
 export type ModelsResponse = { schema_version: 1; revision: string; models: PublicModel[]; native_execution_qualified: false };
@@ -25,7 +37,7 @@ export function parseModels(value: unknown): ModelsResponse {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid model registry row');
     const model = value as Record<string, unknown>;
     if (!identity(model.id) || ids.has(model.id) || !readable(model.label, 200) || !readable(model.provider_model, 256)
-      || !['openai_compatible', 'opencode_ssh', 'codex_cli'].includes(String(model.provider)) || !integer(model.tier, -2147483648, 2147483647)
+      || !SUPPORTED_PROVIDERS.includes(String(model.provider)) || !integer(model.tier, -2147483648, 2147483647)
       || typeof model.enabled !== 'boolean' || !(model.node_id === null || identity(model.node_id))
       || !integer(model.max_concurrency, 1, 1024) || !integer(model.task_max_attempts, 1, 20)
       || !Array.isArray(model.capabilities) || !model.capabilities.length || model.capabilities.length > 64 || !model.capabilities.every(identity)
@@ -55,7 +67,7 @@ function numeric(value: string, name: string, min: number, max: number): number 
   return number;
 }
 export function newModel(draft: ModelDraft, existing: PublicModel[]): ModelSpec {
-  if (!['openai_compatible', 'opencode_ssh', 'codex_cli'].includes(draft.provider)) throw new Error('Choose a supported provider adapter.');
+  if (!SUPPORTED_PROVIDERS.includes(draft.provider)) throw new Error('Choose a supported provider adapter.');
   const id = draft.id.trim(), label = draft.label.trim(), node_id = draft.node_id.trim() || null;
   const provider_model = draft.provider_model.trim();
   const endpoint = draft.endpoint.trim() || null, credential_file_ref = draft.credential_file_ref.trim() || null;
@@ -80,7 +92,7 @@ export function newModel(draft: ModelDraft, existing: PublicModel[]): ModelSpec 
     if (!valid) throw new Error('OpenAI-compatible models require an explicit HTTP(S) endpoint.');
   } else if (draft.provider === 'opencode_ssh') {
     if (!node_id || (endpoint && !/^ssh:\/\/[A-Za-z0-9_.-]{1,128}$/.test(endpoint))) throw new Error('OpenCode SSH requires a node ID and optional ssh://profile reference.');
-  } else if (endpoint) throw new Error('Codex CLI transport is qualified separately; leave endpoint empty.');
+  } else if (endpoint) throw new Error('Local CLI transport is probed separately; leave endpoint empty.');
   if (escalate_to && !existing.some(model => model.id === escalate_to && model.tier >= tier)) throw new Error('Fallback must reference an existing model at the same or higher tier.');
   if (existing.length >= 256) throw new Error('Registry supports at most 256 configured models.');
   return { id, label, provider: draft.provider, provider_model, tier, enabled: draft.enabled, node_id, endpoint, credential_file_ref,

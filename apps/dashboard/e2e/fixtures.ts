@@ -87,7 +87,15 @@ export interface ModelsFixture {
   models: Array<{
     id: string;
     label: string;
-    provider: 'openai_compatible' | 'opencode_ssh' | 'codex_cli';
+    provider:
+      | 'openai_compatible'
+      | 'opencode_ssh'
+      | 'codex_cli'
+      | 'claude_cli'
+      | 'agy_cli'
+      | 'grok_cli'
+      | 'opencode_local'
+      | 'fake';
     provider_model: string;
     tier: number;
     enabled: boolean;

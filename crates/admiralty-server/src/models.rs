@@ -119,6 +119,24 @@ pub async fn update_models(
                 if model.credential_file_ref.is_none() {
                     model.credential_file_ref = previous.credential_file_ref.clone();
                 }
+                if model.program.is_none() {
+                    model.program = previous.program.clone();
+                }
+                if model.roles.is_empty() {
+                    model.roles = previous.roles.clone();
+                }
+                if model.pool.is_none() {
+                    model.pool = previous.pool.clone();
+                }
+                if model.effort.is_none() {
+                    model.effort = previous.effort.clone();
+                }
+                if model.efforts.is_empty() {
+                    model.efforts = previous.efforts.clone();
+                }
+                if model.fallback_profiles.is_empty() {
+                    model.fallback_profiles = previous.fallback_profiles.clone();
+                }
             }
         }
         registry.replace(&request.expected_revision, models)

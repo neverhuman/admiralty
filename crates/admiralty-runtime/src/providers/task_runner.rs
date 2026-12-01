@@ -373,6 +373,12 @@ mod tests {
                     capabilities: capabilities.clone(),
                     task_max_attempts: 2,
                     escalate_to: Some("configured-high-tier".into()),
+                    roles: BTreeSet::new(),
+                    pool: None,
+                    effort: None,
+                    efforts: Vec::new(),
+                    program: None,
+                    fallback_profiles: Vec::new(),
                 },
                 ModelSpec {
                     id: "configured-high-tier".into(),
@@ -388,6 +394,12 @@ mod tests {
                     capabilities,
                     task_max_attempts: 2,
                     escalate_to: None,
+                    roles: BTreeSet::new(),
+                    pool: None,
+                    effort: None,
+                    efforts: Vec::new(),
+                    program: None,
+                    fallback_profiles: Vec::new(),
                 },
             ],
         }
@@ -411,6 +423,12 @@ mod tests {
             capabilities: BTreeSet::from(["code".into()]),
             task_max_attempts: 2,
             escalate_to: None,
+            roles: BTreeSet::new(),
+            pool: None,
+            effort: None,
+            efforts: Vec::new(),
+            program: None,
+            fallback_profiles: Vec::new(),
         };
         let registry = ModelRegistry {
             schema_version: 1,

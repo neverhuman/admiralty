@@ -14,6 +14,7 @@ pub mod native_recovery;
 mod node;
 pub mod ops;
 mod preview;
+mod provider_cmd;
 mod release_evidence;
 pub mod release_ops;
 mod rollout;
@@ -253,6 +254,11 @@ enum Command {
     Check {
         #[command(subcommand)]
         command: check_run::CheckCommand,
+    },
+    /// Probe provider CLI capabilities or run an isolated throwaway-repo provider smoke test.
+    Provider {
+        #[command(subcommand)]
+        command: provider_cmd::ProviderCommand,
     },
 }
 
@@ -1496,6 +1502,9 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Check { command } => {
             tokio::task::spawn_blocking(move || check_run::run(command)).await??;
+        }
+        Command::Provider { command } => {
+            tokio::task::spawn_blocking(move || provider_cmd::run(command)).await??;
         }
     }
     Ok(())

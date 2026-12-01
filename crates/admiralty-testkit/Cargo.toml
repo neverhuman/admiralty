@@ -9,6 +9,7 @@ autotests = false
 [dependencies]
 admiralty-core.workspace = true
 admiralty-runtime.workspace = true
+admiralty-harness.workspace = true
 admiralty-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -423,3 +424,15 @@ path = "tests/integration/codex_round17_p28_p32.rs"
 [[test]]
 name = "codex_p13_p14_p21_round9"
 path = "../../tests/integration/codex_p13_p14_p21_round9.rs"
+
+[[bin]]
+name = "admiralty-fake-agent"
+path = "src/bin/admiralty-fake-agent.rs"
+
+[[test]]
+name = "harness_adapter_conformance"
+path = "../../tests/integration/harness_adapter_conformance.rs"
+
+[[test]]
+name = "harness_worktrees"
+path = "../../tests/integration/harness_worktrees.rs"

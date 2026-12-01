@@ -29,6 +29,7 @@ dependencies = [
  "admiralty-audit",
  "admiralty-core",
  "admiralty-fleetops",
+ "admiralty-harness",
  "admiralty-observe",
  "admiralty-qualify",
  "admiralty-runtime",
@@ -91,6 +92,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "uuid",
 ]
@@ -228,6 +230,7 @@ name = "admiralty-testkit"
 version = "0.1.0"
 dependencies = [
  "admiralty-core",
+ "admiralty-harness",
  "admiralty-qualify",
  "admiralty-runtime",
  "admiralty-server",

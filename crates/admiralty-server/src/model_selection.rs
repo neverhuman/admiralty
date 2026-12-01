@@ -95,6 +95,11 @@ pub const fn provider_snake_case(provider: &Provider) -> &'static str {
         Provider::OpenaiCompatible => "openai_compatible",
         Provider::OpencodeSsh => "opencode_ssh",
         Provider::CodexCli => "codex_cli",
+        Provider::ClaudeCli => "claude_cli",
+        Provider::AgyCli => "agy_cli",
+        Provider::GrokCli => "grok_cli",
+        Provider::OpencodeLocal => "opencode_local",
+        Provider::Fake => "fake",
     }
 }
 

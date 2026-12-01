@@ -1,3 +1,5 @@
+pub mod adapter;
+pub mod adapters;
 pub mod opencode_ssh;
 pub mod supervision;
 pub mod usage;
