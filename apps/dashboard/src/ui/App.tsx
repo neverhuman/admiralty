@@ -18,8 +18,9 @@ const CommandJourneys = lazy(() => import('./CommandJourneys'));
 const Intake = lazy(() => import('./Intake'));
 const Incidents = lazy(() => import('../features/incidents/Incidents'));
 const FleetHealth = lazy(() => import('../features/health/FleetHealth'));
-type View = 'Fleet detail' | 'Fleet health' | 'Fleet operations' | 'Agent brief' | 'Overview' | 'Workplans' | 'Coordination' | 'Commands' | 'Intake' | 'Incidents' | 'Models' | 'Git Flow' | 'Fleet Atlas';
-const destinations: Record<RouteName, View> = { detail: 'Fleet detail', health: 'Fleet health', operations: 'Fleet operations', brief: 'Agent brief', overview: 'Overview', workplans: 'Workplans', coordination: 'Coordination', commands: 'Commands', intake: 'Intake', incidents: 'Incidents', models: 'Models', git: 'Git Flow', atlas: 'Fleet Atlas' };
+const HarnessShell = lazy(() => import('../features/orders/HarnessShell'));
+type View = 'Fleet detail' | 'Fleet health' | 'Fleet operations' | 'Agent brief' | 'Overview' | 'Workplans' | 'Coordination' | 'Commands' | 'Intake' | 'Incidents' | 'Models' | 'Git Flow' | 'Fleet Atlas' | 'Work Orders' | 'Work Order' | 'Agents' | 'Worktrees' | 'Attention';
+const destinations: Record<RouteName, View> = { detail: 'Fleet detail', health: 'Fleet health', operations: 'Fleet operations', brief: 'Agent brief', overview: 'Overview', workplans: 'Workplans', coordination: 'Coordination', commands: 'Commands', intake: 'Intake', incidents: 'Incidents', models: 'Models', git: 'Git Flow', atlas: 'Fleet Atlas', orders: 'Work Orders', order: 'Work Order', agents: 'Agents', worktrees: 'Worktrees', attention: 'Attention' };
 
 /** Navigation grouped by what the operator is doing: watching, acting or configuring. */
 const NAV_GROUPS: ReadonlyArray<{ label: string; items: ReadonlyArray<{ view: View; icon: string }> }> = [
@@ -27,7 +28,19 @@ const NAV_GROUPS: ReadonlyArray<{ label: string; items: ReadonlyArray<{ view: Vi
   { label: 'Operate', items: [{ view: 'Overview', icon: '◫' }, { view: 'Workplans', icon: '≡' }, { view: 'Coordination', icon: '◉' }, { view: 'Commands', icon: '⌘' }, { view: 'Intake', icon: '↧' }, { view: 'Incidents', icon: '!' }] },
   { label: 'Configure', items: [{ view: 'Models', icon: '⚙' }] },
 ];
-const groupOf = (view: View) => NAV_GROUPS.find(group => group.items.some(item => item.view === view))?.label ?? 'Observe';
+const HARNESS_NAV_GROUP: { label: string; items: ReadonlyArray<{ view: View; icon: string }> } = {
+  label: 'Harness',
+  items: [
+    { view: 'Work Orders', icon: '◈' },
+    { view: 'Agents', icon: '◎' },
+    { view: 'Worktrees', icon: '⑂' },
+    { view: 'Attention', icon: '!' },
+  ],
+};
+const groupOf = (view: View) =>
+  view === 'Work Order' || HARNESS_NAV_GROUP.items.some(item => item.view === view)
+    ? 'Harness'
+    : (NAV_GROUPS.find(group => group.items.some(item => item.view === view))?.label ?? 'Observe');
 const DESCRIPTIONS: Partial<Record<View, string>> = {
   'Fleet health': 'Host, Git and service observations, with a bounded log digest.',
   'Fleet operations': 'Project progress, source freshness and operational findings from the existing producer feed.',
@@ -40,6 +53,11 @@ const DESCRIPTIONS: Partial<Record<View, string>> = {
   Incidents: 'Scoped incident history and local improvement proposals.',
   Intake: 'Preserve an original request, inspect unresolved facts and record an immutable capture.',
   Models: 'Provider and model configuration.',
+  'Work Orders': 'Autonomous harness work orders, host capacity, and live SSE state.',
+  'Work Order': 'Plan DAG, verified outcomes, merge queue, observed cost, and chronological timeline.',
+  Agents: 'Probed provider adapters, pool backoff, active runs, and bounded transcripts.',
+  Worktrees: 'Isolated linked Git worktrees grouped by repository with overlap warnings.',
+  Attention: 'Pending plan approvals, blocking worker questions, and host or pool alerts.',
 };
 const THEME_KEY = 'admiralty.theme';
 function storedTheme(): 'dark' | 'light' {
@@ -75,14 +93,52 @@ function App() {
   const commandsView = view === 'Commands';
   const intakeView = view === 'Intake';
   const incidentsView = view === 'Incidents';
+  const harnessView = route.name === 'orders' || route.name === 'order' || route.name === 'agents' || route.name === 'worktrees' || route.name === 'attention';
+  const [harnessStatus, setHarnessStatus] = useState<{ active: boolean; profile: string; attentionCount: number }>({ active: false, profile: '', attentionCount: 0 });
 
   const [hasOpenedIntake, setHasOpenedIntake] = useState(intakeView);
   // Views that never read the native fleet do not hold its event stream open.
-  const fleetFree = visualView || intakeView || incidentsView || healthView;
+  const fleetFree = visualView || intakeView || incidentsView || healthView || harnessView;
 
   useEffect(() => {
     if (intakeView) setHasOpenedIntake(true);
   }, [intakeView]);
+
+  // Opt-in harness probe: only runs once a bearer token is supplied (or on a harness route),
+  // hiding harness navigation cleanly on 404 without altering legacy observation pages.
+  useEffect(() => {
+    if (!token && !harnessView) {
+      setHarnessStatus({ active: false, profile: '', attentionCount: 0 });
+      return;
+    }
+    const ac = new AbortController();
+    void fetch('/v2/harness/summary', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: ac.signal,
+      cache: 'no-store',
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          if (!ac.signal.aborted) setHarnessStatus({ active: false, profile: '', attentionCount: 0 });
+          return;
+        }
+        const data = (await res.json()) as {
+          summary?: { execution_profile?: string };
+          attention_count?: number;
+        };
+        if (!ac.signal.aborted) {
+          setHarnessStatus({
+            active: true,
+            profile: data.summary?.execution_profile ?? 'trusted_local',
+            attentionCount: typeof data.attention_count === 'number' ? data.attention_count : 0,
+          });
+        }
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setHarnessStatus({ active: false, profile: '', attentionCount: 0 });
+      });
+    return () => ac.abort();
+  }, [token, harnessView]);
 
   useEffect(() => {
     setFleet(null); setUpdated(null); setError('');
@@ -113,9 +169,13 @@ function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [showAccess]);
 
+  const visibleNavGroups = useMemo(
+    () => (harnessStatus.active ? [...NAV_GROUPS, HARNESS_NAV_GROUP] : NAV_GROUPS),
+    [harnessStatus.active],
+  );
   const totals = useMemo(() => fleet ? fleetTotals(fleet) : null, [fleet]);
   const paletteCommands = useMemo<PaletteCommand[]>(() => [
-    ...NAV_GROUPS.flatMap(group => group.items.map(item => ({
+    ...visibleNavGroups.flatMap(group => group.items.map(item => ({
       id: `view-${item.view}`, label: item.view === 'Fleet detail' ? 'Fleet detail' : item.view, group: `${group.label.charAt(0)}${group.label.slice(1).toLowerCase()}`,
       keywords: item.view === 'Fleet detail' ? 'legacy detailed view projects trends' : item.view === 'Fleet health' ? 'hosts disk memory git hygiene logs metrics readiness' : undefined,
       run: () => navigate((Object.keys(destinations) as RouteName[]).find(key => destinations[key] === item.view) ?? 'detail'),
@@ -123,7 +183,7 @@ function App() {
     { id: 'theme', label: theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme', group: 'Preferences', keywords: 'appearance color mode', run: () => setTheme(theme === 'dark' ? 'light' : 'dark') },
     { id: 'access', label: 'Session access', group: 'Preferences', keywords: 'token bearer login authenticate', run: () => setShowAccess(true) },
     { id: 'profile', label: 'Profile', group: 'Preferences', keywords: 'name avatar', run: () => setShowProfile(true) },
-  ], [theme]);
+  ], [theme, visibleNavGroups]);
 
   return <div className={`app theme-${theme} ${legacyView ? 'fleet-console' : ''} ${visualView ? 'visual-console' : ''}`}>
     <aside className="sidebar">
@@ -131,10 +191,11 @@ function App() {
         <img className="brand-mark" src={admiraltyMark} fetchPriority="low" decoding="async" alt="Admiralty" /><span><strong>Admiralty</strong> <small>Fleet control</small></span>
       </a>
       <nav aria-label="Main navigation">
-        {NAV_GROUPS.map(group => <div className="nav-group" role="group" aria-label={group.label} key={group.label}>
-          {group.items.map(({ view: item, icon }) => <button key={item} className={`nav-item ${view === item ? 'active' : ''}`} title={item} aria-current={view === item ? 'page' : undefined} onClick={() => setView(item)}>
+        {visibleNavGroups.map(group => <div className="nav-group" role="group" aria-label={group.label} key={group.label}>
+          {group.items.map(({ view: item, icon }) => <button key={item} className={`nav-item ${view === item || (item === 'Work Orders' && view === 'Work Order') ? 'active' : ''}`} title={item} aria-current={view === item || (item === 'Work Orders' && view === 'Work Order') ? 'page' : undefined} onClick={() => setView(item)}>
             <span className="nav-icon" data-icon={icon} aria-hidden="true" /><span className="nav-text">{item === 'Overview' && fleet?.simulated ? 'Demo overview' : item}</span>
             {item === 'Coordination' && fleet && <span className="nav-count">{fleet.coordination.queued_messages}</span>}
+            {item === 'Attention' && harnessStatus.attentionCount > 0 && <span className="nav-count">{harnessStatus.attentionCount}</span>}
           </button>)}
         </div>)}
       </nav>
@@ -146,7 +207,7 @@ function App() {
       <header className="topbar">
         <div className="breadcrumbs"><span className="crumb-group">{groupOf(view)}</span> <span data-icon="/" aria-hidden="true" /> <strong>{view === 'Overview' && fleet?.simulated ? 'Demo overview' : view}</strong></div>
         <div className="top-actions"><button className="palette-button" title="Go to a view or run a command" aria-keyshortcuts="Control+K Meta+K" aria-haspopup="dialog" aria-expanded={showPalette} onClick={() => setShowPalette(true)}><span>Go to…</span><kbd>Ctrl K</kbd></button>
-          <span className={`connection ${!legacyView && !intakeView && !incidentsView && !healthView && connection === 'connected' ? 'online' : !legacyView && !intakeView && !incidentsView && !healthView && connection === 'paused' ? 'offline' : ''}`} aria-live="polite"><i />{intakeView || incidentsView ? 'Scoped operator access' : legacyView ? 'Detailed producer view' : route.name === 'brief' || route.name === 'operations' ? 'Producer observations' : healthView ? 'Observations and service checks' : connection === 'connected' ? 'Live updates' : connection === 'paused' ? 'Updates paused' : connection === 'reconnecting' ? 'Reconnecting' : 'Connecting'}</span>
+          <span className={`connection ${!legacyView && !intakeView && !incidentsView && !healthView && !harnessView && connection === 'connected' ? 'online' : !legacyView && !intakeView && !incidentsView && !healthView && !harnessView && connection === 'paused' ? 'offline' : ''}`} aria-live="polite"><i />{harnessView ? (harnessStatus.active ? `Harness: ${harnessStatus.profile}` : 'Harness opt-in') : intakeView || incidentsView ? 'Scoped operator access' : legacyView ? 'Detailed producer view' : route.name === 'brief' || route.name === 'operations' ? 'Producer observations' : healthView ? 'Observations and service checks' : connection === 'connected' ? 'Live updates' : connection === 'paused' ? 'Updates paused' : connection === 'reconnecting' ? 'Reconnecting' : 'Connecting'}</span>
           <button className="icon-button" aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><span data-icon={theme === 'dark' ? '☼' : '◐'} aria-hidden="true" /></button>
           <button className="operator-button" title="Your profile" onClick={() => setShowProfile(true)}><ProfileAvatar name={profileName} className="small" profile={profile} /><span>{profileName}</span><span data-icon="⌄" aria-hidden="true" /></button>
         </div>
@@ -154,24 +215,25 @@ function App() {
 
       <div className={`content ${legacyView ? 'legacy-content' : ''}`}>
         <section className="page-heading"><div><h1>{legacyView ? 'Fleet detail' : view === 'Overview' && fleet?.simulated ? 'Demo overview' : view}</h1><p>{DESCRIPTIONS[view]}</p></div>
-          <div className="heading-meta"><span className={`mode-pill ${!legacyView && !visualView && !intakeView && !incidentsView && !healthView && fleet?.simulated ? 'simulation' : ''}`}>{incidentsView ? 'Scoped incidents' : intakeView ? 'Scoped intake' : legacyView || healthView ? 'Producer observations' : fleet?.simulated ? 'Simulation: synthetic tasks' : fleet ? 'Native snapshot' : 'Awaiting data'}</span>{!legacyView && !intakeView && !incidentsView && !healthView && <span className="freshness"><i />{updated ? `Updated ${updated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'No snapshot yet'}</span>}</div>
+          <div className="heading-meta"><span className={`mode-pill ${!legacyView && !visualView && !intakeView && !incidentsView && !healthView && !harnessView && fleet?.simulated ? 'simulation' : ''}`}>{harnessView ? (harnessStatus.active ? `Harness: ${harnessStatus.profile}` : 'Harness disabled') : incidentsView ? 'Scoped incidents' : intakeView ? 'Scoped intake' : legacyView || healthView ? 'Producer observations' : fleet?.simulated ? 'Simulation: synthetic tasks' : fleet ? 'Native snapshot' : 'Awaiting data'}</span>{!legacyView && !intakeView && !incidentsView && !healthView && !harnessView && <span className="freshness"><i />{updated ? `Updated ${updated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'No snapshot yet'}</span>}</div>
         </section>
+        {harnessView && <Suspense fallback={<div className="loading-card" role="status">Loading harness command center…</div>}><HarnessShell section={route.name as 'orders' | 'order' | 'agents' | 'worktrees' | 'attention'} orderId={route.params.get('id')} token={token || undefined} onAccess={() => setShowAccess(true)} /></Suspense>}
         {visualView && <Suspense fallback={<div className="loading-card" role="status">Loading observatory…</div>}><LiveViews mode={route.name === 'atlas' ? 'atlas' : 'git'} token={token || undefined} onAccess={() => setShowAccess(true)} /></Suspense>}
         {route.name === 'health' && <Suspense fallback={<div className="loading-card" role="status">Loading fleet health…</div>}><FleetHealth token={token || undefined} onAccess={() => setShowAccess(true)} /></Suspense>}
         {incidentsView && <Suspense fallback={<div role="status">Loading incident history…</div>}><Incidents token={token} /></Suspense>}
         {route.name === 'operations' && <Suspense fallback={<div className="loading-card" role="status">Loading fleet operations…</div>}><Operations token={token || undefined} /></Suspense>}
         {route.name === 'brief' && <Suspense fallback={<div className="loading-card" role="status">Loading agent brief…</div>}><AgentBrief token={token || undefined} onAccess={() => setShowAccess(true)} /></Suspense>}
         {legacyView && <LegacyDetailed token={token || undefined} />}
-        {!legacyView && !visualView && !intakeView && !incidentsView && !healthView && fleet?.simulated && <div className="simulation-note">Simulation: these synthetic projects and tasks are separate from the real producer fleet.</div>}
-        {!legacyView && !visualView && !modelsView && !commandsView && !intakeView && !incidentsView && !healthView && error && <div className="error-banner" role="status"><span>{connection === 'paused' ? 'Updates paused' : 'Connection issue'}</span><span>{error}{connection === 'reconnecting' ? ' · Reconnecting automatically.' : ''}</span><button className="text-button" onClick={() => setRetry(value => value + 1)}>Retry connection</button></div>}
-        {!legacyView && !visualView && !modelsView && !commandsView && !intakeView && !incidentsView && !healthView && !fleet && !error && <div className="loading-card">Connecting to the local native service…</div>}
+        {!legacyView && !visualView && !intakeView && !incidentsView && !healthView && !harnessView && fleet?.simulated && <div className="simulation-note">Simulation: these synthetic projects and tasks are separate from the real producer fleet.</div>}
+        {!legacyView && !visualView && !modelsView && !commandsView && !intakeView && !incidentsView && !healthView && !harnessView && error && <div className="error-banner" role="status"><span>{connection === 'paused' ? 'Updates paused' : 'Connection issue'}</span><span>{error}{connection === 'reconnecting' ? ' · Reconnecting automatically.' : ''}</span><button className="text-button" onClick={() => setRetry(value => value + 1)}>Retry connection</button></div>}
+        {!legacyView && !visualView && !modelsView && !commandsView && !intakeView && !incidentsView && !healthView && !harnessView && !fleet && !error && <div className="loading-card">Connecting to the local native service…</div>}
         {fleet && view === 'Overview' && <Overview fleet={fleet} totals={totals!} onWorkplans={() => setView('Workplans')} />}
         {view === 'Workplans' && <NativeTasks fleet={fleet} error={error} connection={connection} />}
         {fleet && view === 'Coordination' && <Coordination fleet={fleet} />}
         {view === 'Models' && <Models token={token || undefined} onAccess={() => setShowAccess(true)} />}
         {commandsView && <Suspense fallback={<div className="loading-card" role="status">Loading task commands…</div>}><CommandJourneys token={token || undefined} onAccess={() => setShowAccess(true)} onRefreshSnapshot={() => setRetry(value => value + 1)} /></Suspense>}
         {(intakeView || hasOpenedIntake) && <div hidden={!intakeView}><Suspense fallback={<div className="loading-card" role="status">Loading request intake…</div>}><Intake token={token || undefined} onAccess={() => setShowAccess(true)} /></Suspense></div>}
-        <footer className="page-footer"><span>{incidentsView ? 'Scoped incident history and local proposals' : intakeView ? 'Separate scoped access for raw requests' : route.name === 'git' ? 'Git observations and operator chat' : commandsView ? 'Operator commands require session access' : modelsView ? 'Model policy configuration' : route.name === 'brief' || route.name === 'operations' ? 'Read only. Source: producer snapshot' : healthView ? 'Read only. Source: producer snapshot and service checks' : `Read only. Source: ${legacyView ? 'producer snapshot' : 'native fleet API'}`}</span><span>{incidentsView ? 'Review required before action' : intakeView ? 'No execution or acceptance grant' : healthView ? 'Findings describe observations; no action is taken' : legacyView ? 'Source provenance and uncertainty preserved' : <>Native execution {fleet?.native_execution_qualified ? 'qualified' : 'not qualified'} <b data-icon="·" aria-hidden="true" /> Usage {formatUnknown(fleet?.coordination.measured_tokens)}</>}</span></footer>
+        <footer className="page-footer"><span>{harnessView ? `Opt-in harness (${harnessStatus.active ? harnessStatus.profile : 'disabled'})` : incidentsView ? 'Scoped incident history and local proposals' : intakeView ? 'Separate scoped access for raw requests' : route.name === 'git' ? 'Git observations and operator chat' : commandsView ? 'Operator commands require session access' : modelsView ? 'Model policy configuration' : route.name === 'brief' || route.name === 'operations' ? 'Read only. Source: producer snapshot' : healthView ? 'Read only. Source: producer snapshot and service checks' : `Read only. Source: ${legacyView ? 'producer snapshot' : 'native fleet API'}`}</span><span>{harnessView ? 'Explicit requested vs observed state; legacy native execution remains unqualified' : incidentsView ? 'Review required before action' : intakeView ? 'No execution or acceptance grant' : healthView ? 'Findings describe observations; no action is taken' : legacyView ? 'Source provenance and uncertainty preserved' : <>Native execution {fleet?.native_execution_qualified ? 'qualified' : 'not qualified'} <b data-icon="·" aria-hidden="true" /> Usage {formatUnknown(fleet?.coordination.measured_tokens)}</>}</span></footer>
       </div>
     </main>
     {showProfile && <ProfileSettings onClose={() => setShowProfile(false)} onAccess={() => { setShowProfile(false); setShowAccess(true); }} />}
