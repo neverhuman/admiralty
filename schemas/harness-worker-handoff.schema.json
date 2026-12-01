@@ -1,0 +1,69 @@
+{
+  "$defs": {
+    "HarnessHandoffStatus": {
+      "enum": [
+        "done",
+        "contract_wrong",
+        "too_large",
+        "blocked"
+      ],
+      "type": "string"
+    },
+    "TaskId": {
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "assumptions": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "blocking_question": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changed_files": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "notes": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "status": {
+      "$ref": "#/$defs/HarnessHandoffStatus"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "task_id": {
+      "$ref": "#/$defs/TaskId"
+    }
+  },
+  "required": [
+    "schema_version",
+    "task_id",
+    "status",
+    "summary",
+    "changed_files",
+    "assumptions",
+    "notes"
+  ],
+  "title": "HarnessWorkerHandoff",
+  "type": "object"
+}

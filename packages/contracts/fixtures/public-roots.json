@@ -957,5 +957,282 @@
     "status": {
       "state": "provisional"
     }
+  },
+  "HarnessOrderSpec": {
+    "schema_version": 1,
+    "order_id": "wo-001",
+    "root_id": "root-wo-001",
+    "title": "Add harness foundation",
+    "request_text": "Add deterministic order transitions and static plan linting.",
+    "targets": [
+      {
+        "project_id": "admiralty",
+        "base_ref": "origin/main",
+        "deliver": "pull_request"
+      }
+    ],
+    "outcomes": [
+      {
+        "id": "O1",
+        "text": "Deterministic order transitions",
+        "source_quote": "deterministic order transitions"
+      }
+    ],
+    "budget": {
+      "max_cost_microusd": "5000000",
+      "max_input_tokens": "2000000",
+      "max_output_tokens": "500000",
+      "max_wall_secs": 3600,
+      "max_total_attempts": 16
+    },
+    "approval": {
+      "mode": "review"
+    },
+    "requested_planner_profile": "fable-5-2",
+    "requested_worker_profile": "gpt-6-luna"
+  },
+  "HarnessPlanProposal": {
+    "schema_version": 1,
+    "order_id": "wo-001",
+    "plan_revision": 1,
+    "base_commits": {
+      "admiralty": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "outcomes": [
+      {
+        "id": "O1",
+        "text": "Deterministic order transitions",
+        "source_quote": "deterministic order transitions"
+      }
+    ],
+    "tasks": [
+      {
+        "key": "order-sm",
+        "kind": "feature",
+        "project_id": "admiralty",
+        "title": "Add order state machine",
+        "objective": "Implement pure order state transitions and tests",
+        "non_goals": [
+          "No provider execution"
+        ],
+        "owned_paths": [
+          "crates/admiralty-core/src/harness/order.rs",
+          "crates/admiralty-core/tests/harness_contracts.rs"
+        ],
+        "forbidden_paths": [
+          ".github"
+        ],
+        "read_first": [
+          "AGENTS.md"
+        ],
+        "depends_on": [],
+        "cross_project_after": [],
+        "covers": [
+          "O1"
+        ],
+        "criteria": [
+          {
+            "id": "C1",
+            "text": "Transitions pass unit tests",
+            "check_ids": [
+              "unit"
+            ]
+          }
+        ],
+        "checks": [
+          {
+            "id": "unit",
+            "program": "cargo",
+            "args": [
+              "test",
+              "-p",
+              "admiralty-core"
+            ],
+            "cwd": ".",
+            "timeout_secs": 300,
+            "on_base": "fail"
+          }
+        ],
+        "difficulty": "simple",
+        "size": {
+          "files": 2,
+          "changed_lines": 120
+        },
+        "required_capabilities": [
+          "coding"
+        ],
+        "review": "none"
+      }
+    ],
+    "final_checks": [
+      {
+        "id": "matrix",
+        "program": "pnpm",
+        "args": [
+          "check"
+        ],
+        "cwd": ".",
+        "timeout_secs": 1800,
+        "on_base": "any"
+      }
+    ],
+    "assumptions": [],
+    "questions": []
+  },
+  "HarnessOrderRecord": {
+    "schema_version": 1,
+    "order_id": "wo-001",
+    "revision": "1",
+    "captain_epoch": "1",
+    "state": "draft",
+    "previous_state": null,
+    "active_plan_revision": 0,
+    "spec": {
+      "schema_version": 1,
+      "order_id": "wo-001",
+      "root_id": "root-wo-001",
+      "title": "Add harness foundation",
+      "request_text": "Add deterministic order transitions and static plan linting.",
+      "targets": [
+        {
+          "project_id": "admiralty",
+          "base_ref": "origin/main",
+          "deliver": "pull_request"
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "O1",
+          "text": "Deterministic order transitions",
+          "source_quote": "deterministic order transitions"
+        }
+      ],
+      "budget": {
+        "max_cost_microusd": "5000000",
+        "max_input_tokens": "2000000",
+        "max_output_tokens": "500000",
+        "max_wall_secs": 3600,
+        "max_total_attempts": 16
+      },
+      "approval": {
+        "mode": "review"
+      },
+      "requested_planner_profile": "fable-5-2",
+      "requested_worker_profile": "gpt-6-luna"
+    },
+    "blocked_reason": null,
+    "created_utc": "2026-12-01T12:00:00Z",
+    "updated_utc": "2026-12-01T12:00:00Z"
+  },
+  "HarnessLaneRecord": {
+    "schema_version": 1,
+    "lane_id": "lane-1",
+    "order_id": "wo-001",
+    "project_id": "admiralty",
+    "task_id": "wo-001.order-sm",
+    "attempt_number": 1,
+    "kind": "task",
+    "state": "active",
+    "branch": "adm/wo-001/t/order-sm/a1",
+    "worktree_path": "/tmp/admiralty/.agent/worktrees/wo-001/t-order-sm-a1",
+    "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_commit": null,
+    "created_utc": "2026-12-01T12:00:00Z",
+    "updated_utc": "2026-12-01T12:00:00Z"
+  },
+  "HarnessAttemptRecord": {
+    "schema_version": 1,
+    "attempt_id": "att-1",
+    "order_id": "wo-001",
+    "task_id": "wo-001.order-sm",
+    "attempt_number": 1,
+    "counted_attempt": true,
+    "state": "running",
+    "reject_reason": null,
+    "lane_id": "lane-1",
+    "profile_id": "gpt-6-luna",
+    "requested_model": "gpt-6-luna",
+    "observed_model": null,
+    "requested_effort": "medium",
+    "provider_session_id": null,
+    "candidate_commit": null,
+    "usage": {
+      "input_tokens": "0",
+      "cached_input_tokens": "0",
+      "output_tokens": "0",
+      "reasoning_output_tokens": "0",
+      "cost_microusd": null,
+      "cost_known": false
+    },
+    "started_utc": "2026-12-01T12:00:00Z",
+    "finished_utc": null
+  },
+  "HarnessAgentEvent": {
+    "schema_version": 1,
+    "seq": "18446744073709551615",
+    "run_id": "run-1",
+    "observed_utc": "2026-12-01T12:00:00Z",
+    "payload": {
+      "kind": "session_started",
+      "provider_session_id": "sess-1",
+      "observed_model": "gpt-6-luna"
+    }
+  },
+  "HarnessAttemptVerdict": {
+    "schema_version": 1,
+    "verdict_id": "verdict-1",
+    "order_id": "wo-001",
+    "task_id": "wo-001.order-sm",
+    "attempt_id": "att-1",
+    "candidate_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "accepted": true,
+    "reject_reason": null,
+    "checks": [
+      {
+        "check_id": "unit",
+        "exit_code": 0,
+        "passed": true,
+        "timed_out": false,
+        "duration_ms": "1250",
+        "output_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "output_tail": "test ok"
+      }
+    ],
+    "changed_paths": [
+      "crates/admiralty-core/src/harness/order.rs"
+    ],
+    "out_of_scope_paths": [],
+    "tree_mutated_by_check": false,
+    "summary": "all checks passed on clean verify tree",
+    "decided_utc": "2026-12-01T12:00:00Z"
+  },
+  "HarnessWorkerHandoff": {
+    "schema_version": 1,
+    "task_id": "wo-001.order-sm",
+    "status": "done",
+    "summary": "Implemented order state machine and unit tests.",
+    "changed_files": [
+      "crates/admiralty-core/src/harness/order.rs"
+    ],
+    "assumptions": [],
+    "blocking_question": null,
+    "notes": []
+  },
+  "HarnessSummary": {
+    "schema_version": 1,
+    "execution_profile": "trusted_local",
+    "runtime_enabled": true,
+    "active_orders": 1,
+    "active_attempts": 1,
+    "active_lanes": 1,
+    "adapters": [
+      {
+        "profile_id": "gpt-6-luna",
+        "provider": "codex_cli",
+        "status": "ready",
+        "observed_version": "codex-cli 0.172.0",
+        "detail": null
+      }
+    ]
   }
 }

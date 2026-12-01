@@ -7,6 +7,7 @@ pub mod backup;
 pub mod context_renders;
 pub mod custody;
 pub mod excursions;
+pub mod harness;
 pub mod inbox;
 pub mod inference_slots;
 pub mod intake;
@@ -491,6 +492,14 @@ enum Request {
     ExecuteLifecycle {
         input: Box<AppendInput>,
         reply: Reply<AppendReceipt>,
+    },
+    HarnessCommand {
+        envelope: Box<harness::HarnessCommandEnvelope>,
+        reply: Reply<harness::HarnessReceipt>,
+    },
+    HarnessQuery {
+        query: Box<harness::HarnessQuery>,
+        reply: Reply<harness::HarnessQueryResult>,
     },
     RegisterWorkplan {
         request: Box<workplans::RegisterWorkplanRequest>,
@@ -1171,6 +1180,28 @@ impl Store {
     ) -> Result<Option<context_renders::ContextBaseline>> {
         context_renders::validate_page_request(&scope, None, 1)?;
         self.ask(|reply| Request::ContextBaseline { scope, reply })
+    }
+
+    /// Executes one idempotent, transactional harness command on the sole SQLite writer.
+    pub fn harness(
+        &self,
+        envelope: harness::HarnessCommandEnvelope,
+    ) -> Result<harness::HarnessReceipt> {
+        self.ask(|reply| Request::HarnessCommand {
+            envelope: Box::new(envelope),
+            reply,
+        })
+    }
+
+    /// Reads harness state consistently through the sole SQLite writer connection.
+    pub fn harness_query(
+        &self,
+        query: harness::HarnessQuery,
+    ) -> Result<harness::HarnessQueryResult> {
+        self.ask(|reply| Request::HarnessQuery {
+            query: Box::new(query),
+            reply,
+        })
     }
 
     /// Trusted in-process dispatcher seam on the single writer connection.
@@ -1871,6 +1902,7 @@ impl Writer {
         usage_observations::initialize(&startup)?;
         admission_reservations::initialize(&startup)?;
         inference_slots::initialize(&startup)?;
+        harness::initialize_in_transaction(&startup)?;
         let generation = startup
             .query_row(
                 "SELECT value FROM metadata WHERE key='recovery_generation'",
@@ -2395,6 +2427,23 @@ impl Writer {
                         context_renders::baseline(&self.connection, &scope)
                             .map_err(StoreError::from),
                     );
+                }
+                Request::HarnessCommand { envelope, reply } => {
+                    let result = (|| {
+                        let tx = self
+                            .connection
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let receipt = harness::apply_in_transaction(&tx, &envelope)?;
+                        tx.commit()?;
+                        Ok(receipt)
+                    })();
+                    if result.as_ref().is_ok_and(|receipt| !receipt.duplicate) {
+                        changes.send_replace(());
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::HarnessQuery { query, reply } => {
+                    let _ = reply.send(harness::query(&self.connection, &query));
                 }
                 Request::ClaimOutboxKey {
                     now,

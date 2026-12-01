@@ -160,3 +160,28 @@ const roundedInterfaceRevision: TaskInterfaceContractV2['interface_revision'] = 
 // @ts-expect-error A V2 type name does not change its source-owned schema version.
 const inventedExecutionVersion: ExecutionRequirementsV2['schema_version'] = 2;
 void [roundedBudget, roundedInterfaceRevision, inventedExecutionVersion];
+
+import {
+  validateHarnessOrderSpec, validateHarnessPlanProposal, validateHarnessOrderRecord,
+  validateHarnessLaneRecord, validateHarnessAttemptRecord, validateHarnessAgentEvent,
+  validateHarnessAttemptVerdict, validateHarnessWorkerHandoff, validateHarnessSummary,
+} from '@admiralty/contracts';
+import type {
+  HarnessOrderSpec, HarnessPlanProposal, HarnessOrderRecord, HarnessLaneRecord,
+  HarnessAttemptRecord, HarnessAgentEvent, HarnessAttemptVerdict, HarnessWorkerHandoff,
+  HarnessSummary,
+} from '@admiralty/contracts';
+import type { HarnessOrderSpec as HarnessOrderSpecSubpath } from '@admiralty/contracts/harness-order-spec';
+import type { HarnessSummary as HarnessSummarySubpath } from '@admiralty/contracts/harness-summary';
+if (validateHarnessOrderSpec(input)) { const spec: HarnessOrderSpec & HarnessOrderSpecSubpath = input; void spec.budget.max_cost_microusd; }
+if (validateHarnessPlanProposal(input)) { const plan: HarnessPlanProposal = input; void plan.tasks; }
+if (validateHarnessOrderRecord(input)) { const rec: HarnessOrderRecord = input; const epoch: string = rec.captain_epoch; void epoch; }
+if (validateHarnessLaneRecord(input)) { const lane: HarnessLaneRecord = input; void lane.branch; }
+if (validateHarnessAttemptRecord(input)) { const att: HarnessAttemptRecord = input; void att.usage.input_tokens; }
+if (validateHarnessAgentEvent(input)) { const evt: HarnessAgentEvent = input; const seq: string = evt.seq; void seq; }
+if (validateHarnessAttemptVerdict(input)) { const v: HarnessAttemptVerdict = input; void v.accepted; }
+if (validateHarnessWorkerHandoff(input)) { const h: HarnessWorkerHandoff = input; void h.status; }
+if (validateHarnessSummary(input)) { const s: HarnessSummary & HarnessSummarySubpath = input; void s.adapters; }
+// @ts-expect-error Harness event sequence retains canonical decimal string wire encoding.
+const roundedHarnessSeq: HarnessAgentEvent['seq'] = 9007199254740992;
+void roundedHarnessSeq;

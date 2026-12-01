@@ -87,6 +87,48 @@
     },
     "./coordination-envelope-v2": {
       "types": "./generated/coordination-envelope-v2.ts"
+    },
+    "./task-attempt-outcome-ledger": {
+      "types": "./generated/task-attempt-outcome-ledger.ts"
+    },
+    "./attempt-outcome-projection": {
+      "types": "./generated/attempt-outcome-projection.ts"
+    },
+    "./execution-requirements-v2": {
+      "types": "./generated/execution-requirements-v2.ts"
+    },
+    "./execution-requirements-capsule-binding": {
+      "types": "./generated/execution-requirements-capsule-binding.ts"
+    },
+    "./task-interface-contract-v2": {
+      "types": "./generated/task-interface-contract-v2.ts"
+    },
+    "./harness-order-spec": {
+      "types": "./generated/harness-order-spec.ts"
+    },
+    "./harness-plan-proposal": {
+      "types": "./generated/harness-plan-proposal.ts"
+    },
+    "./harness-order-record": {
+      "types": "./generated/harness-order-record.ts"
+    },
+    "./harness-lane-record": {
+      "types": "./generated/harness-lane-record.ts"
+    },
+    "./harness-attempt-record": {
+      "types": "./generated/harness-attempt-record.ts"
+    },
+    "./harness-agent-event": {
+      "types": "./generated/harness-agent-event.ts"
+    },
+    "./harness-attempt-verdict": {
+      "types": "./generated/harness-attempt-verdict.ts"
+    },
+    "./harness-worker-handoff": {
+      "types": "./generated/harness-worker-handoff.ts"
+    },
+    "./harness-summary": {
+      "types": "./generated/harness-summary.ts"
     }
   },
   "sideEffects": false

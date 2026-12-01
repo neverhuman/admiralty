@@ -51,6 +51,15 @@ const specifications: ReadonlyArray<readonly [stem: string, title: string]> = [
   ['execution-requirements-v2', 'ExecutionRequirementsV2'],
   ['execution-requirements-capsule-binding', 'ExecutionRequirementsCapsuleBinding'],
   ['task-interface-contract-v2', 'TaskInterfaceContractV2'],
+  ['harness-order-spec', 'HarnessOrderSpec'],
+  ['harness-plan-proposal', 'HarnessPlanProposal'],
+  ['harness-order-record', 'HarnessOrderRecord'],
+  ['harness-lane-record', 'HarnessLaneRecord'],
+  ['harness-attempt-record', 'HarnessAttemptRecord'],
+  ['harness-agent-event', 'HarnessAgentEvent'],
+  ['harness-attempt-verdict', 'HarnessAttemptVerdict'],
+  ['harness-worker-handoff', 'HarnessWorkerHandoff'],
+  ['harness-summary', 'HarnessSummary'],
 ];
 const check = process.argv.length === 3 && process.argv[2] === '--check';
 if (process.argv.length > 2 && !check) {

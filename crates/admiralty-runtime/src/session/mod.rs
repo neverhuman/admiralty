@@ -47,6 +47,64 @@ const INPUT_TIMEOUT: Duration = Duration::from_millis(250);
 const TERM_GRACE: Duration = Duration::from_millis(200);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 const CAPTURE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const INITIAL_STDIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Configurable resource and signal bounds for [`SessionHost`].
+///
+/// [`SessionLimits::default`] preserves the exact legacy prototype constants.
+/// [`SessionLimits::harness_default`] enables 8 MiB segmented journaling,
+/// larger capture/input envelopes, and graceful `SIGINT -> SIGTERM -> SIGKILL`
+/// process-group teardown for autonomous coding runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    pub max_capture_bytes: u64,
+    pub max_journal_records: usize,
+    pub max_input_bytes: usize,
+    pub max_input_journal_bytes: u64,
+    pub max_sessions: usize,
+    /// Per-segment byte cap for rotating output journals. `0` disables rotation.
+    pub segment_bytes: u64,
+    /// Optional `SIGINT` grace sent to the owned process group before `SIGTERM`.
+    pub interrupt_before_term: Option<Duration>,
+    pub term_grace: Duration,
+    pub kill_grace: Duration,
+    /// Sync every record (legacy default) vs. sync on segment rotation and EOF.
+    pub sync_each_record: bool,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            max_capture_bytes: MAX_CAPTURE_BYTES,
+            max_journal_records: MAX_JOURNAL_RECORDS,
+            max_input_bytes: MAX_INPUT_BYTES,
+            max_input_journal_bytes: MAX_INPUT_JOURNAL_BYTES,
+            max_sessions: MAX_SESSIONS,
+            segment_bytes: 0,
+            interrupt_before_term: None,
+            term_grace: TERM_GRACE,
+            kill_grace: KILL_GRACE,
+            sync_each_record: true,
+        }
+    }
+}
+
+impl SessionLimits {
+    pub fn harness_default() -> Self {
+        Self {
+            max_capture_bytes: 256 * 1024 * 1024,
+            max_journal_records: 2_000_000,
+            max_input_bytes: 1024 * 1024,
+            max_input_journal_bytes: 4 * 1024 * 1024,
+            max_sessions: 256,
+            segment_bytes: 8 * 1024 * 1024,
+            interrupt_before_term: Some(Duration::from_millis(250)),
+            term_grace: Duration::from_millis(500),
+            kill_grace: KILL_GRACE,
+            sync_each_record: false,
+        }
+    }
+}
 
 // One shared envelope for direct host, daemon and prepared provider launches.
 pub const MAX_LAUNCH_ARG_BYTES: usize = 64 * 1024;
@@ -283,12 +341,18 @@ struct InputRecord<'a> {
     bytes: &'a [u8],
 }
 
-struct InputJournal(File);
+struct InputJournal(File, u64);
 
 impl InputJournal {
+    #[cfg(test)]
     fn create(path: PathBuf) -> io::Result<Self> {
+        Self::create_with_limit(path, MAX_INPUT_JOURNAL_BYTES)
+    }
+
+    fn create_with_limit(path: PathBuf, max_bytes: u64) -> io::Result<Self> {
         Ok(Self(
             OpenOptions::new().write(true).create_new(true).open(path)?,
+            max_bytes,
         ))
     }
 
@@ -306,7 +370,7 @@ impl InputJournal {
             bytes,
         })
         .map_err(io::Error::other)?;
-        if self.0.metadata()?.len() + data.len() as u64 + 1 > MAX_INPUT_JOURNAL_BYTES {
+        if self.0.metadata()?.len() + data.len() as u64 + 1 > self.1 {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "input journal limit reached",
@@ -327,7 +391,7 @@ impl InputJournal {
             bytes,
         };
         let maximum = serde_json::to_vec(&record).map_err(io::Error::other)?.len() as u64 + 1;
-        if self.0.metadata()?.len() + maximum * 2 > MAX_INPUT_JOURNAL_BYTES {
+        if self.0.metadata()?.len() + maximum * 2 > self.1 {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "input journal cannot reserve delivery outcome",
@@ -340,6 +404,7 @@ impl InputJournal {
 #[derive(Clone, Copy)]
 struct RecordIndex {
     raw_offset: u64,
+    segment_index: usize,
     file_offset: u64,
     len: usize,
     stream: OutputStream,
@@ -347,10 +412,14 @@ struct RecordIndex {
 
 struct Journal {
     file: File,
-    path: PathBuf,
+    base_path: PathBuf,
+    segment_paths: Vec<PathBuf>,
+    segment_sizes: Vec<u64>,
+    current_segment: usize,
     next_offset: u64,
     file_bytes: u64,
     index: Vec<RecordIndex>,
+    limits: SessionLimits,
     failure: Option<String>,
     stdout_eof: bool,
     stderr_eof: bool,
@@ -358,22 +427,48 @@ struct Journal {
 }
 
 impl Journal {
+    #[cfg(test)]
     fn create(path: PathBuf) -> io::Result<Self> {
+        Self::create_with_limits(path, SessionLimits::default())
+    }
+
+    fn create_with_limits(path: PathBuf, limits: SessionLimits) -> io::Result<Self> {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
         Ok(Self {
             file,
-            path,
+            base_path: path.clone(),
+            segment_paths: vec![path],
+            segment_sizes: vec![0],
+            current_segment: 0,
             next_offset: 0,
             file_bytes: 0,
             index: Vec::new(),
+            limits,
             failure: None,
             stdout_eof: false,
             stderr_eof: false,
             final_output_offset: None,
         })
+    }
+
+    fn rotate_segment(&mut self) -> io::Result<()> {
+        self.file.sync_all()?;
+        let next_idx = self.segment_paths.len();
+        let mut next_name = self.base_path.as_os_str().to_os_string();
+        next_name.push(format!(".{next_idx:04}"));
+        let next_path = PathBuf::from(next_name);
+        let next_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&next_path)?;
+        self.file = next_file;
+        self.segment_paths.push(next_path);
+        self.segment_sizes.push(0);
+        self.current_segment = next_idx;
+        Ok(())
     }
 
     fn append(&mut self, stream: OutputStream, bytes: &[u8]) -> io::Result<()> {
@@ -389,8 +484,8 @@ impl Journal {
         }
         let records = bytes.len().div_ceil(MAX_RECORD);
         let needed = bytes.len() as u64 + records as u64 * 13;
-        if self.file_bytes + needed > MAX_CAPTURE_BYTES
-            || self.index.len() + records > MAX_JOURNAL_RECORDS
+        if self.file_bytes + needed > self.limits.max_capture_bytes
+            || self.index.len() + records > self.limits.max_journal_records
         {
             self.failure =
                 Some("output capture limit reached; acknowledged prefix preserved".into());
@@ -405,6 +500,7 @@ impl Journal {
         }
         result
     }
+
     fn mark_eof(&mut self, stream: OutputStream) {
         match stream {
             OutputStream::Stdout => self.stdout_eof = true,
@@ -421,6 +517,15 @@ impl Journal {
 
     fn append_records(&mut self, stream: OutputStream, bytes: &[u8]) -> io::Result<()> {
         for part in bytes.chunks(MAX_RECORD) {
+            let record_bytes = 13 + part.len() as u64;
+            let cur_size = self.segment_sizes[self.current_segment];
+            if self.limits.segment_bytes > 0
+                && cur_size > 0
+                && cur_size + record_bytes > self.limits.segment_bytes
+            {
+                self.rotate_segment()?;
+            }
+            let seg_offset = self.segment_sizes[self.current_segment];
             let offset = self.next_offset;
             self.file.write_all(&offset.to_le_bytes())?;
             self.file.write_all(&[match stream {
@@ -429,24 +534,29 @@ impl Journal {
             }])?;
             self.file.write_all(&(part.len() as u32).to_le_bytes())?;
             self.file.write_all(part)?;
-            // Each complete record is a durability boundary. A torn final record
-            // is detected by tail() and is never reported as acknowledged output.
-            self.file.sync_data()?;
+            // Each complete record is a durability boundary when sync_each_record is enabled.
+            if self.limits.sync_each_record {
+                self.file.sync_data()?;
+            }
             self.index.push(RecordIndex {
                 raw_offset: offset,
-                file_offset: self.file_bytes,
+                segment_index: self.current_segment,
+                file_offset: seg_offset,
                 len: part.len(),
                 stream,
             });
-            self.file_bytes += 13 + part.len() as u64;
+            self.segment_sizes[self.current_segment] += record_bytes;
+            self.file_bytes += record_bytes;
             self.next_offset += part.len() as u64;
         }
         Ok(())
     }
 
     fn tail(&self, from: u64, max_bytes: usize) -> io::Result<Tail> {
-        let mut file = File::open(&self.path)?;
-        if file.metadata()?.len() != self.file_bytes {
+        // Always validate the first segment's exact length even when reading an empty tail.
+        let mut opened: Option<(usize, File)> = None;
+        let first_len = fs::metadata(&self.segment_paths[0])?.len();
+        if first_len != self.segment_sizes[0] {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "output journal length differs from durable record boundary",
@@ -462,6 +572,23 @@ impl Journal {
             if remaining == 0 {
                 break;
             }
+            let need_open = opened
+                .as_ref()
+                .is_none_or(|(seg, _)| *seg != record.segment_index);
+            if need_open {
+                let seg_path = &self.segment_paths[record.segment_index];
+                let file = File::open(seg_path)?;
+                if file.metadata()?.len() != self.segment_sizes[record.segment_index] {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "output journal length differs from durable record boundary",
+                    ));
+                }
+                opened = Some((record.segment_index, file));
+            }
+            let (_, file) = opened
+                .as_mut()
+                .ok_or_else(|| io::Error::other("journal segment unavailable"))?;
             file.seek(SeekFrom::Start(record.file_offset))?;
             let mut header = [0_u8; 13];
             file.read_exact(&mut header)?;
@@ -527,10 +654,12 @@ struct Session {
     input: Mutex<InputState>,
     journal: Arc<Mutex<Journal>>,
     readers: Mutex<Vec<JoinHandle<io::Result<()>>>>,
+    limits: SessionLimits,
 }
 
 pub struct SessionHost {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    limits: SessionLimits,
 }
 
 impl Drop for Session {
@@ -541,7 +670,7 @@ impl Drop for Session {
         };
         let status = match child.try_wait() {
             Ok(Some(status)) => Some((status, false)),
-            _ => terminate_owned_child(child)
+            _ => terminate_owned_child_with_limits(child, &self.limits)
                 .ok()
                 .map(|status| (status, true)),
         };
@@ -600,15 +729,24 @@ impl Default for SessionHost {
 
 impl SessionHost {
     pub fn new() -> Self {
+        Self::with_limits(SessionLimits::default())
+    }
+
+    pub fn with_limits(limits: SessionLimits) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            limits,
         }
+    }
+
+    pub fn limits(&self) -> SessionLimits {
+        self.limits
     }
 
     /// Launches exactly `program` with the supplied argv. No shell command string
     /// is constructed. `spool_dir` must be a new directory whose parent exists.
     pub fn launch(&self, spec: LaunchSpec) -> Result<(), SessionError> {
-        self.launch_inner(spec, None)
+        self.launch_inner(spec, None, None)
     }
 
     /// Launch with only the explicitly supplied environment. No parent values
@@ -621,17 +759,59 @@ impl SessionHost {
         environment: &[(OsString, OsString)],
     ) -> Result<(), SessionError> {
         validate_launch_environment(environment)?;
-        self.launch_inner(spec, Some(environment))
+        self.launch_inner(spec, Some(environment), None)
+    }
+
+    /// Launch with an explicit environment and chunked initial stdin payload,
+    /// closing stdin with EOF once delivery completes.
+    pub fn launch_with_environment_and_stdin(
+        &self,
+        spec: LaunchSpec,
+        environment: Option<&[(OsString, OsString)]>,
+        initial_stdin: &[u8],
+    ) -> Result<(), SessionError> {
+        if let Some(env) = environment {
+            validate_launch_environment(env)?;
+        }
+        if initial_stdin.len() > self.limits.max_input_bytes {
+            return Err(SessionError::InvalidSpec(
+                "initial stdin exceeds session max_input_bytes limit",
+            ));
+        }
+        self.launch_inner(spec, environment, Some(initial_stdin))
+    }
+
+    /// Reclaims an already-exited session handle from the active in-memory map
+    /// so long-running daemons do not exhaust `max_sessions`. The on-disk run-ID
+    /// lock file remains preserved to prevent duplicate launches.
+    pub fn release_finished(&self, run_id: &str) -> Result<bool, SessionError> {
+        let mut sessions = self.sessions.lock().map_err(|_| SessionError::Poisoned)?;
+        let Some(session) = sessions.get(run_id) else {
+            return Ok(false);
+        };
+        let finished = session
+            .child
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?
+            .try_wait()?
+            .is_some();
+        if finished {
+            sessions.remove(run_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn launch_inner(
         &self,
         spec: LaunchSpec,
         environment: Option<&[(OsString, OsString)]>,
+        initial_stdin: Option<&[u8]>,
     ) -> Result<(), SessionError> {
         validate_spec(&spec)?;
         let mut sessions = self.sessions.lock().map_err(|_| SessionError::Poisoned)?;
-        if sessions.len() >= MAX_SESSIONS {
+        if sessions.len() >= self.limits.max_sessions {
             return Err(SessionError::InvalidSpec(
                 "prototype session capacity reached",
             ));
@@ -663,10 +843,14 @@ impl SessionHost {
             capture_error: None,
         };
         write_manifest_new(&manifest_path, &manifest)?;
-        let journal = Arc::new(Mutex::new(Journal::create(
+        let journal = Arc::new(Mutex::new(Journal::create_with_limits(
             spec.spool_dir.join(JOURNAL_FILE),
+            self.limits,
         )?));
-        let input_journal = InputJournal::create(spec.spool_dir.join(INPUT_JOURNAL_FILE))?;
+        let mut input_journal = InputJournal::create_with_limit(
+            spec.spool_dir.join(INPUT_JOURNAL_FILE),
+            self.limits.max_input_journal_bytes,
+        )?;
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -698,7 +882,7 @@ impl SessionHost {
                 (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
                 (stdin, stdout, stderr) => {
                     drop((stdin, stdout, stderr));
-                    let _ = terminate_owned_child(&mut child);
+                    let _ = terminate_owned_child_with_limits(&mut child, &self.limits);
                     return Err(SessionError::MissingPipe("child stdio"));
                 }
             };
@@ -713,7 +897,7 @@ impl SessionHost {
             capture_thread(stderr, OutputStream::Stderr, Arc::clone(&journal)),
         ];
         if let Err(error) = write_manifest_replace(&manifest_path, &manifest) {
-            let _ = terminate_owned_child(&mut child);
+            let _ = terminate_owned_child_with_limits(&mut child, &self.limits);
             let deadline = Instant::now() + CAPTURE_DRAIN_GRACE;
             while readers.iter().any(|reader| !reader.is_finished()) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
@@ -725,19 +909,66 @@ impl SessionHost {
             }
             return Err(error);
         }
+        let (stdin_slot, input_epoch, input_closed, input_outcome_unknown) = if let Some(bytes) =
+            initial_stdin
+        {
+            // Deliver large initial stdin in chunks and close EOF cleanly.
+            let summary = format!("initial_stdin_bytes={}", bytes.len());
+            input_journal.record(1, "automation", "initial_prepared", summary.as_bytes())?;
+            let payload = bytes.to_vec();
+            let mut child_stdin = stdin;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let spawned = thread::Builder::new()
+                .name("admiralty-initial-stdin".into())
+                .spawn(move || {
+                    let mut write_res = Ok(());
+                    for chunk in payload.chunks(64 * 1024) {
+                        if let Err(err) = child_stdin.write_all(chunk) {
+                            write_res = Err(err);
+                            break;
+                        }
+                    }
+                    if write_res.is_ok() {
+                        write_res = child_stdin.flush();
+                    }
+                    drop(child_stdin);
+                    let _ = tx.send(write_res);
+                });
+            let delivered =
+                spawned.is_ok() && matches!(rx.recv_timeout(INITIAL_STDIN_TIMEOUT), Ok(Ok(())));
+            manifest.input_epoch = 1;
+            manifest.input_closed = delivered;
+            manifest.input_outcome_unknown = !delivered;
+            let _ = write_manifest_replace(&manifest_path, &manifest);
+            if delivered {
+                let _ =
+                    input_journal.record(1, "automation", "initial_eof_closed", summary.as_bytes());
+            } else {
+                let _ = input_journal.record(
+                    1,
+                    "automation",
+                    "initial_outcome_unknown",
+                    summary.as_bytes(),
+                );
+            }
+            (None, 1, delivered, !delivered)
+        } else {
+            (Some(stdin), 0, false, false)
+        };
         let session = Arc::new(Session {
             child: Mutex::new(child),
             input: Mutex::new(InputState {
-                stdin: Some(stdin),
-                epoch: 0,
-                outcome_unknown: false,
-                closed: false,
+                stdin: stdin_slot,
+                epoch: input_epoch,
+                outcome_unknown: input_outcome_unknown,
+                closed: input_closed,
                 manifest_path,
                 manifest,
                 journal: input_journal,
             }),
             journal,
             readers: Mutex::new(readers),
+            limits: self.limits,
         });
         sessions.insert(spec.run_id, session);
         Ok(())
@@ -751,9 +982,9 @@ impl SessionHost {
         kind: InputKind,
         bytes: &[u8],
     ) -> Result<InputReceipt, SessionError> {
-        if bytes.len() > MAX_INPUT_BYTES {
+        if bytes.len() > self.limits.max_input_bytes {
             return Err(SessionError::InvalidSpec(
-                "input exceeds prototype 4096-byte limit",
+                "input exceeds session input byte limit",
             ));
         }
         let session = self.get(run_id)?;
@@ -1015,7 +1246,7 @@ impl SessionHost {
                 .is_some();
             if failed {
                 let mut child = session.child.lock().map_err(|_| SessionError::Poisoned)?;
-                break terminate_owned_child(&mut child)?;
+                break terminate_owned_child_with_limits(&mut child, &session.limits)?;
             }
             thread::sleep(Duration::from_millis(5));
         };
@@ -1037,7 +1268,7 @@ impl SessionHost {
             let mut child = session.child.lock().map_err(|_| SessionError::Poisoned)?;
             match child.try_wait()? {
                 Some(status) => status,
-                None => terminate_owned_child(&mut child)?,
+                None => terminate_owned_child_with_limits(&mut child, &session.limits)?,
             }
         };
         {
@@ -1119,6 +1350,7 @@ fn signal_owned_group(pid: u32, signal: &str) -> io::Result<bool> {
             )
         })?;
     let signal = match signal {
+        "INT" => Signal::INT,
         "TERM" => Signal::TERM,
         "KILL" => Signal::KILL,
         _ => {
@@ -1151,6 +1383,57 @@ fn poll_exit(child: &mut Child, grace: Duration) -> io::Result<Option<ExitStatus
 #[cfg(unix)]
 fn terminate_owned_child(child: &mut Child) -> io::Result<ExitStatus> {
     terminate_owned_child_with_signal(child, signal_owned_group)
+}
+
+#[cfg(unix)]
+fn terminate_owned_child_with_limits(
+    child: &mut Child,
+    limits: &SessionLimits,
+) -> io::Result<ExitStatus> {
+    if limits.interrupt_before_term.is_none()
+        && limits.term_grace == TERM_GRACE
+        && limits.kill_grace == KILL_GRACE
+    {
+        return terminate_owned_child(child);
+    }
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    let pid = child.id();
+    if let Some(int_grace) = limits.interrupt_before_term {
+        let _ = signal_owned_group(pid, "INT");
+        if let Some(status) = poll_exit(child, int_grace)? {
+            return Ok(status);
+        }
+    }
+    let _ = signal_owned_group(pid, "TERM");
+    if let Some(status) = poll_exit(child, limits.term_grace)? {
+        return Ok(status);
+    }
+    let _ = signal_owned_group(pid, "KILL");
+    let kill_result = child.kill();
+    if let Some(status) = poll_exit(child, limits.kill_grace)? {
+        return Ok(status);
+    }
+    kill_result?;
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "owned child did not exit after KILL; ownership retained",
+    ))
+}
+
+#[cfg(not(unix))]
+fn terminate_owned_child_with_limits(
+    child: &mut Child,
+    limits: &SessionLimits,
+) -> io::Result<ExitStatus> {
+    child.kill()?;
+    poll_exit(child, limits.kill_grace)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "owned child did not exit after termination; ownership retained",
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -2082,6 +2365,132 @@ mod tests {
         assert!(matches!(
             host.launch(launch),
             Err(SessionError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
+    fn segmented_journal_captures_and_tails_beyond_legacy_8_mib_limit() {
+        let temp = TempDir::new().expect("tempdir");
+        let limits = SessionLimits {
+            max_capture_bytes: 32 * 1024 * 1024,
+            max_journal_records: 100_000,
+            segment_bytes: 4 * 1024 * 1024,
+            sync_each_record: false,
+            ..SessionLimits::harness_default()
+        };
+        let host = SessionHost::with_limits(limits);
+        // Emit 10 MiB of 'A' bytes -> spans 3 segments (>= 10 MiB > legacy 8 MiB limit).
+        let launch = spec(
+            &temp,
+            "seg-10m",
+            &[
+                "-c",
+                "dd if=/dev/zero bs=65536 count=160 2>/dev/null | tr '\\0' 'A'",
+            ],
+        );
+        host.launch(launch.clone()).expect("launch segmented run");
+        let status = host.wait("seg-10m").expect("wait segmented run");
+        assert!(status.success());
+        assert!(launch.spool_dir.join("output.journal").exists());
+        assert!(launch.spool_dir.join("output.journal.0001").exists());
+        assert!(launch.spool_dir.join("output.journal.0002").exists());
+
+        let mut offset = 0_u64;
+        let mut total = 0_usize;
+        loop {
+            let page = host
+                .tail("seg-10m", offset, MAX_TAIL_BYTES)
+                .expect("tail page");
+            if page.chunks.is_empty() {
+                break;
+            }
+            for chunk in &page.chunks {
+                assert!(chunk.bytes.iter().all(|b| *b == b'A'));
+                total += chunk.bytes.len();
+            }
+            assert!(page.next_offset > offset);
+            offset = page.next_offset;
+        }
+        assert_eq!(total, 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn chunked_initial_stdin_delivers_large_payload_and_closes_eof() {
+        let temp = TempDir::new().expect("tempdir");
+        let host = SessionHost::with_limits(SessionLimits::harness_default());
+        let payload = vec![b'x'; 512 * 1024];
+        let launch = spec(&temp, "big-stdin", &["-c", "wc -c"]);
+        host.launch_with_environment_and_stdin(launch, None, &payload)
+            .expect("launch with 512 KiB stdin");
+        let status = host.wait("big-stdin").expect("wait big-stdin");
+        assert!(status.success());
+        let out = String::from_utf8(output(&host, "big-stdin")).expect("utf8 wc output");
+        assert_eq!(out.trim(), (512 * 1024).to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_limits_interrupt_before_term_stops_sigint_ignoring_child_and_kills_grandchild() {
+        let temp = TempDir::new().expect("tempdir");
+        let marker = temp.path().join("grandchild.pid");
+        let script = format!(
+            "trap '' INT; (sleep 30) & echo $! > '{}'; printf ready; wait",
+            marker.display()
+        );
+        let limits = SessionLimits {
+            interrupt_before_term: Some(Duration::from_millis(80)),
+            term_grace: Duration::from_millis(250),
+            ..SessionLimits::harness_default()
+        };
+        let host = SessionHost::with_limits(limits);
+        host.launch(spec(&temp, "sigint-ignore", &["-c", &script]))
+            .expect("launch sigint-ignore");
+        await_output(&host, "sigint-ignore", b"ready");
+        let grandchild_pid: i32 = fs::read_to_string(&marker)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid int");
+        let _ = host.terminate("sigint-ignore").expect("terminate group");
+        // Verify grandchild is no longer alive (ESRCH) within a short grace.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let alive = rustix::process::Pid::from_raw(grandchild_pid)
+                .map(|pid| rustix::process::test_kill_process(pid).is_ok())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("grandchild pid {grandchild_pid} survived process-group teardown");
+    }
+
+    #[test]
+    fn release_finished_reclaims_session_capacity_while_preserving_duplicate_run_lock() {
+        let temp = TempDir::new().expect("tempdir");
+        let limits = SessionLimits {
+            max_sessions: 2,
+            ..SessionLimits::harness_default()
+        };
+        let host = SessionHost::with_limits(limits);
+        for id in ["r1", "r2"] {
+            host.launch(spec(&temp, id, &["-c", "printf ok"]))
+                .expect("launch within cap");
+            host.wait(id).expect("wait");
+        }
+        assert!(matches!(
+            host.launch(spec(&temp, "r3", &["-c", "printf ok"])),
+            Err(SessionError::InvalidSpec(_))
+        ));
+        assert!(host.release_finished("r1").expect("release r1"));
+        host.launch(spec(&temp, "r3", &["-c", "printf ok"]))
+            .expect("launch r3 after releasing r1");
+        host.wait("r3").expect("wait r3");
+        // Re-launching r1 must still fail due to the durable on-disk run lock.
+        assert!(matches!(
+            host.launch(spec(&temp, "r1", &["-c", "printf dup"])),
+            Err(SessionError::DuplicateRun(_))
         ));
     }
 }

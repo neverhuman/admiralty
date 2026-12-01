@@ -1,0 +1,107 @@
+{
+  "$defs": {
+    "HarnessLaneKind": {
+      "enum": [
+        "plan",
+        "integration",
+        "task",
+        "verify"
+      ],
+      "type": "string"
+    },
+    "HarnessLaneState": {
+      "enum": [
+        "creating",
+        "active",
+        "sealed",
+        "merged",
+        "abandoned",
+        "retired",
+        "quarantined"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "type": "string"
+    },
+    "TaskId": {
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "attempt_number": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "base_commit": {
+      "type": "string"
+    },
+    "branch": {
+      "type": "string"
+    },
+    "created_utc": {
+      "type": "string"
+    },
+    "head_commit": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "$ref": "#/$defs/HarnessLaneKind"
+    },
+    "lane_id": {
+      "type": "string"
+    },
+    "order_id": {
+      "type": "string"
+    },
+    "project_id": {
+      "$ref": "#/$defs/ProjectId"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "state": {
+      "$ref": "#/$defs/HarnessLaneState"
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "updated_utc": {
+      "type": "string"
+    },
+    "worktree_path": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "lane_id",
+    "order_id",
+    "project_id",
+    "attempt_number",
+    "kind",
+    "state",
+    "branch",
+    "worktree_path",
+    "base_commit",
+    "created_utc",
+    "updated_utc"
+  ],
+  "title": "HarnessLaneRecord",
+  "type": "object"
+}

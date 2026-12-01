@@ -1,0 +1,396 @@
+use admiralty_core::{AttemptId, ProjectId, RootId, TaskId, harness::*, interfaces::DecimalU64};
+use admiralty_store::{
+    Store,
+    harness::{HarnessCommand, HarnessCommandEnvelope, HarnessQuery, HarnessQueryResult},
+};
+use std::collections::BTreeMap;
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("0700 tempdir");
+    }
+    dir
+}
+
+fn sample_order_spec(order_id: &str) -> HarnessOrderSpec {
+    HarnessOrderSpec {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        order_id: order_id.into(),
+        root_id: RootId::new(format!("root-{order_id}")).expect("root"),
+        title: "Harness store persistence test".into(),
+        request_text: "Persist order, lanes, attempts, verdicts, and events atomically.".into(),
+        targets: vec![HarnessOrderTarget {
+            project_id: ProjectId::new("admiralty").expect("project"),
+            base_ref: "origin/main".into(),
+            deliver: HarnessDeliverMode::PullRequest,
+        }],
+        outcomes: vec![HarnessOutcomeSpec {
+            id: "O1".into(),
+            text: "Persist order state".into(),
+            source_quote: Some("Persist order".into()),
+        }],
+        budget: HarnessOrderBudget {
+            max_cost_microusd: DecimalU64::new(1_000_000),
+            max_input_tokens: DecimalU64::new(500_000),
+            max_output_tokens: DecimalU64::new(100_000),
+            max_wall_secs: 3_600,
+            max_total_attempts: 10,
+        },
+        approval: HarnessApprovalMode::Review,
+        requested_planner_profile: None,
+        requested_worker_profile: None,
+    }
+}
+
+fn env(command_id: &str, command: HarnessCommand) -> HarnessCommandEnvelope {
+    HarnessCommandEnvelope {
+        command_id: command_id.into(),
+        observed_utc: "2026-12-01T12:00:00Z".into(),
+        command,
+    }
+}
+
+#[test]
+fn harness_commands_enforce_idempotency_cas_and_i1_i2_uniqueness() {
+    let dir = private_dir();
+    let db = dir.path().join("admiralty.db");
+    let store = Store::open(&db).expect("open store");
+
+    // Create order + idempotent exact replay + conflicting command_id collision.
+    let create = env(
+        "cmd-create-1",
+        HarnessCommand::CreateOrder {
+            spec: sample_order_spec("wo-1"),
+        },
+    );
+    let r1 = store.harness(create.clone()).expect("create order");
+    assert!(!r1.duplicate);
+    assert_eq!(r1.event_seq.get(), 1);
+
+    let r1_dup = store.harness(create).expect("exact replay succeeds");
+    assert!(r1_dup.duplicate);
+    assert_eq!(r1_dup.event_seq, r1.event_seq);
+
+    let collision = env(
+        "cmd-create-1",
+        HarnessCommand::CreateOrder {
+            spec: sample_order_spec("wo-different"),
+        },
+    );
+    assert!(
+        store.harness(collision).is_err(),
+        "command_id collision must fail"
+    );
+
+    // CAS on revision and captain_epoch.
+    store
+        .harness(env(
+            "cmd-start-plan",
+            HarnessCommand::TransitionOrder {
+                order_id: "wo-1".into(),
+                expected_revision: DecimalU64::new(1),
+                expected_captain_epoch: DecimalU64::new(1),
+                event: HarnessOrderEvent::StartPlanning,
+            },
+        ))
+        .expect("draft -> planning");
+
+    // Stale revision rejected.
+    assert!(
+        store
+            .harness(env(
+                "cmd-stale-cas",
+                HarnessCommand::TransitionOrder {
+                    order_id: "wo-1".into(),
+                    expected_revision: DecimalU64::new(1),
+                    expected_captain_epoch: DecimalU64::new(1),
+                    event: HarnessOrderEvent::Pause,
+                },
+            ))
+            .is_err()
+    );
+
+    // Reassign Captain bumps epoch; old epoch is rejected.
+    store
+        .harness(env(
+            "cmd-reassign",
+            HarnessCommand::ReassignCaptain {
+                order_id: "wo-1".into(),
+                expected_revision: DecimalU64::new(2),
+                expected_captain_epoch: DecimalU64::new(1),
+                reason: "handoff".into(),
+            },
+        ))
+        .expect("captain reassigned");
+    assert!(
+        store
+            .harness(env(
+                "cmd-old-epoch",
+                HarnessCommand::TransitionOrder {
+                    order_id: "wo-1".into(),
+                    expected_revision: DecimalU64::new(3),
+                    expected_captain_epoch: DecimalU64::new(1),
+                    event: HarnessOrderEvent::Pause,
+                },
+            ))
+            .is_err()
+    );
+
+    // Record plan and approve at epoch 2.
+    let mut base_commits = BTreeMap::new();
+    base_commits.insert("admiralty".into(), "a".repeat(40));
+    let proposal = HarnessPlanProposal {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        order_id: "wo-1".into(),
+        plan_revision: 1,
+        base_commits,
+        outcomes: sample_order_spec("wo-1").outcomes,
+        tasks: vec![HarnessPlannedTask {
+            key: "t1".into(),
+            kind: HarnessTaskKind::Feature,
+            project_id: ProjectId::new("admiralty").expect("project"),
+            title: "Task 1".into(),
+            objective: "Implement t1".into(),
+            non_goals: vec![],
+            owned_paths: vec!["crates/admiralty-core/tests/t1.rs".into()],
+            forbidden_paths: vec![],
+            read_first: vec![],
+            depends_on: vec![],
+            cross_project_after: vec![],
+            covers: vec!["O1".into()],
+            criteria: vec![HarnessProposedCriterion {
+                id: "C1".into(),
+                text: "Passes".into(),
+                check_ids: vec!["unit".into()],
+            }],
+            checks: vec![HarnessProposedCheck {
+                id: "unit".into(),
+                program: "cargo".into(),
+                args: vec!["test".into()],
+                cwd: ".".into(),
+                timeout_secs: 60,
+                on_base: HarnessBaseExpectation::Fail,
+            }],
+            difficulty: HarnessDifficulty::Simple,
+            size: HarnessSizeEstimate {
+                files: 1,
+                changed_lines: 20,
+            },
+            required_capabilities: vec!["coding".into()],
+            review: HarnessReviewMode::None,
+        }],
+        final_checks: vec![],
+        assumptions: vec![],
+        questions: vec![],
+    };
+    store
+        .harness(env(
+            "cmd-plan",
+            HarnessCommand::RecordPlan {
+                proposal,
+                authority_ref: "harness:trusted_local".into(),
+                simulated: false,
+            },
+        ))
+        .expect("record plan");
+    store
+        .harness(env(
+            "cmd-approve",
+            HarnessCommand::ApprovePlan {
+                order_id: "wo-1".into(),
+                plan_revision: 1,
+                expected_revision: DecimalU64::new(3),
+                expected_captain_epoch: DecimalU64::new(2),
+            },
+        ))
+        .expect("approve plan");
+
+    // Invariant I1: active worktree path & active branch uniqueness.
+    let lane1 = HarnessLaneRecord {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        lane_id: "lane-1".into(),
+        order_id: "wo-1".into(),
+        project_id: ProjectId::new("admiralty").expect("project"),
+        task_id: Some(TaskId::new("wo-1.t1").expect("task")),
+        attempt_number: 1,
+        kind: HarnessLaneKind::Task,
+        state: HarnessLaneState::Active,
+        branch: "adm/wo-1/t/t1/a1".into(),
+        worktree_path: "/tmp/wt/wo-1/t1-a1".into(),
+        base_commit: "a".repeat(40),
+        head_commit: None,
+        created_utc: "2026-12-01T12:00:00Z".into(),
+        updated_utc: "2026-12-01T12:00:00Z".into(),
+    };
+    store
+        .harness(env(
+            "cmd-lane-1",
+            HarnessCommand::RegisterLane {
+                lane: lane1.clone(),
+            },
+        ))
+        .expect("register lane 1");
+
+    let mut dup_path = lane1.clone();
+    dup_path.lane_id = "lane-2".into();
+    dup_path.branch = "adm/wo-1/t/t1/a2".into();
+    assert!(
+        store
+            .harness(env(
+                "cmd-lane-dup-path",
+                HarnessCommand::RegisterLane { lane: dup_path }
+            ))
+            .is_err(),
+        "I1 must reject duplicate active worktree_path"
+    );
+
+    let mut dup_branch = lane1.clone();
+    dup_branch.lane_id = "lane-3".into();
+    dup_branch.worktree_path = "/tmp/wt/wo-1/t1-a3".into();
+    assert!(
+        store
+            .harness(env(
+                "cmd-lane-dup-branch",
+                HarnessCommand::RegisterLane { lane: dup_branch }
+            ))
+            .is_err(),
+        "I1 must reject duplicate active (project, branch)"
+    );
+
+    // Retiring lane-1 releases the active path/branch uniqueness lock.
+    store
+        .harness(env(
+            "cmd-lane-1-retire",
+            HarnessCommand::UpdateLaneState {
+                lane_id: "lane-1".into(),
+                state: HarnessLaneState::Retired,
+                head_commit: Some("b".repeat(40)),
+            },
+        ))
+        .expect("retire lane 1");
+
+    // Invariant I2: at most one active attempt per task.
+    let att1 = HarnessAttemptRecord {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        attempt_id: AttemptId::new("att-1").expect("att1"),
+        order_id: "wo-1".into(),
+        task_id: TaskId::new("wo-1.t1").expect("task"),
+        attempt_number: 1,
+        counted_attempt: true,
+        state: HarnessAttemptState::Running,
+        reject_reason: None,
+        lane_id: Some("lane-1".into()),
+        profile_id: "gpt-6-luna".into(),
+        requested_model: "gpt-6-luna".into(),
+        observed_model: None,
+        requested_effort: Some("medium".into()),
+        provider_session_id: None,
+        candidate_commit: None,
+        usage: HarnessUsageTotals::default(),
+        started_utc: "2026-12-01T12:00:00Z".into(),
+        finished_utc: None,
+    };
+    store
+        .harness(env(
+            "cmd-att-1",
+            HarnessCommand::StartAttempt {
+                attempt: att1.clone(),
+            },
+        ))
+        .expect("start attempt 1");
+
+    let mut att2 = att1.clone();
+    att2.attempt_id = AttemptId::new("att-2").expect("att2");
+    att2.attempt_number = 2;
+    assert!(
+        store
+            .harness(env(
+                "cmd-att-2-conflict",
+                HarnessCommand::StartAttempt {
+                    attempt: att2.clone()
+                }
+            ))
+            .is_err(),
+        "I2 must reject second active attempt for same task"
+    );
+
+    // Reject attempt 1 with ProviderQuota -> counted_attempt becomes false and attempt 2 is now allowed!
+    store
+        .harness(env(
+            "cmd-att-1-quota",
+            HarnessCommand::UpdateAttempt {
+                attempt_id: AttemptId::new("att-1").expect("att1"),
+                state: HarnessAttemptState::Rejected,
+                reject_reason: Some(HarnessRejectReason::ProviderQuota),
+                observed_model: None,
+                provider_session_id: None,
+                candidate_commit: None,
+                finished_utc: Some("2026-12-01T12:01:00Z".into()),
+            },
+        ))
+        .expect("reject attempt 1 on quota");
+
+    store
+        .harness(env(
+            "cmd-att-2-ok",
+            HarnessCommand::StartAttempt { attempt: att2 },
+        ))
+        .expect("attempt 2 allowed once attempt 1 is non-active");
+
+    // Verify backup, reopen, and event cursoring preserve all harness rows.
+    let backup_path = dir.path().join("backup.db");
+    store.backup(&backup_path).expect("online SQLite backup");
+    drop(store);
+
+    let reopened = Store::open(&backup_path).expect("reopen backup");
+    let HarnessQueryResult::Order(Some(order)) = reopened
+        .harness_query(HarnessQuery::GetOrder {
+            order_id: "wo-1".into(),
+        })
+        .expect("get order")
+    else {
+        panic!("expected persisted order in backup");
+    };
+    assert_eq!(order.state, HarnessOrderState::Running);
+    assert_eq!(order.captain_epoch.get(), 2);
+    assert_eq!(order.active_plan_revision, 1);
+
+    let HarnessQueryResult::Attempts(attempts) = reopened
+        .harness_query(HarnessQuery::ListAttempts {
+            order_id: "wo-1".into(),
+            task_id: Some(TaskId::new("wo-1.t1").expect("task")),
+        })
+        .expect("list attempts")
+    else {
+        panic!("expected attempts");
+    };
+    assert_eq!(attempts.len(), 2);
+    assert!(!attempts[0].counted_attempt, "quota failure must not count");
+    assert_eq!(attempts[1].state, HarnessAttemptState::Running);
+
+    let HarnessQueryResult::Events(events) = reopened
+        .harness_query(HarnessQuery::ListEventsAfter {
+            after_seq: 0,
+            limit: 50,
+        })
+        .expect("list events")
+    else {
+        panic!("expected events");
+    };
+    assert!(events.len() >= 8);
+    assert!(events.windows(2).all(|w| w[0].seq.get() < w[1].seq.get()));
+
+    let HarnessQueryResult::SummaryCounts(counts) = reopened
+        .harness_query(HarnessQuery::SummaryCounts)
+        .expect("summary counts")
+    else {
+        panic!("expected summary counts");
+    };
+    assert_eq!(counts.active_orders, 1);
+    assert_eq!(counts.active_attempts, 1);
+    assert_eq!(counts.active_lanes, 0);
+}

@@ -1,0 +1,297 @@
+{
+  "$defs": {
+    "DecimalU64": {
+      "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4]|18446744073709551615)(?![\\s\\S])",
+      "type": "string"
+    },
+    "HarnessApprovalMode": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "auto",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "review",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "max_cost_microusd": {
+              "$ref": "#/$defs/DecimalU64"
+            },
+            "max_tasks": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mode": {
+              "const": "review_if",
+              "type": "string"
+            },
+            "touches_protected": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "mode",
+            "max_tasks",
+            "max_cost_microusd",
+            "touches_protected"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HarnessDeliverMode": {
+      "enum": [
+        "pull_request",
+        "branch_only",
+        "local_fast_forward"
+      ],
+      "type": "string"
+    },
+    "HarnessOrderBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "max_cost_microusd": {
+          "$ref": "#/$defs/DecimalU64"
+        },
+        "max_input_tokens": {
+          "$ref": "#/$defs/DecimalU64"
+        },
+        "max_output_tokens": {
+          "$ref": "#/$defs/DecimalU64"
+        },
+        "max_total_attempts": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_wall_secs": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_cost_microusd",
+        "max_input_tokens",
+        "max_output_tokens",
+        "max_wall_secs",
+        "max_total_attempts"
+      ],
+      "type": "object"
+    },
+    "HarnessOrderSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "$ref": "#/$defs/HarnessApprovalMode"
+        },
+        "budget": {
+          "$ref": "#/$defs/HarnessOrderBudget"
+        },
+        "order_id": {
+          "type": "string"
+        },
+        "outcomes": {
+          "items": {
+            "$ref": "#/$defs/HarnessOutcomeSpec"
+          },
+          "type": "array"
+        },
+        "request_text": {
+          "type": "string"
+        },
+        "requested_planner_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested_worker_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root_id": {
+          "$ref": "#/$defs/RootId"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "targets": {
+          "items": {
+            "$ref": "#/$defs/HarnessOrderTarget"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "order_id",
+        "root_id",
+        "title",
+        "request_text",
+        "targets",
+        "outcomes",
+        "budget",
+        "approval"
+      ],
+      "type": "object"
+    },
+    "HarnessOrderState": {
+      "enum": [
+        "draft",
+        "planning",
+        "plan_review",
+        "running",
+        "integrating",
+        "delivering",
+        "delivered",
+        "blocked",
+        "paused",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "HarnessOrderTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "base_ref": {
+          "type": "string"
+        },
+        "deliver": {
+          "$ref": "#/$defs/HarnessDeliverMode"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "project_id",
+        "base_ref",
+        "deliver"
+      ],
+      "type": "object"
+    },
+    "HarnessOutcomeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "source_quote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "type": "string"
+    },
+    "RootId": {
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "active_plan_revision": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "blocked_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "captain_epoch": {
+      "$ref": "#/$defs/DecimalU64"
+    },
+    "created_utc": {
+      "type": "string"
+    },
+    "order_id": {
+      "type": "string"
+    },
+    "previous_state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HarnessOrderState"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revision": {
+      "$ref": "#/$defs/DecimalU64"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "spec": {
+      "$ref": "#/$defs/HarnessOrderSpec"
+    },
+    "state": {
+      "$ref": "#/$defs/HarnessOrderState"
+    },
+    "updated_utc": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "order_id",
+    "revision",
+    "captain_epoch",
+    "state",
+    "active_plan_revision",
+    "spec",
+    "created_utc",
+    "updated_utc"
+  ],
+  "title": "HarnessOrderRecord",
+  "type": "object"
+}

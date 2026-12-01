@@ -28,7 +28,7 @@ const GENERATED_GUARD_ENTRY: &[u8] =
     include_bytes!("../../../packages/contracts/generated/validators.mjs");
 // This deliberately exact allowlist is reviewed with the public generator. A
 // release never discovers dependencies by traversing a source directory.
-const GENERATED_GUARD_MODULES: [(&str, &[u8]); 25] = [
+const GENERATED_GUARD_MODULES: [(&str, &[u8]); 34] = [
     (
         "validators-base.mjs",
         include_bytes!("../../../packages/contracts/generated/validators-base.mjs"),
@@ -146,6 +146,50 @@ const GENERATED_GUARD_MODULES: [(&str, &[u8]); 25] = [
         include_bytes!(
             "../../../packages/contracts/generated/validators-task-interface-contract-v2.mjs"
         ),
+    ),
+    (
+        "validators-harness-order-spec.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-harness-order-spec.mjs"),
+    ),
+    (
+        "validators-harness-plan-proposal.mjs",
+        include_bytes!(
+            "../../../packages/contracts/generated/validators-harness-plan-proposal.mjs"
+        ),
+    ),
+    (
+        "validators-harness-order-record.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-harness-order-record.mjs"),
+    ),
+    (
+        "validators-harness-lane-record.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-harness-lane-record.mjs"),
+    ),
+    (
+        "validators-harness-attempt-record.mjs",
+        include_bytes!(
+            "../../../packages/contracts/generated/validators-harness-attempt-record.mjs"
+        ),
+    ),
+    (
+        "validators-harness-agent-event.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-harness-agent-event.mjs"),
+    ),
+    (
+        "validators-harness-attempt-verdict.mjs",
+        include_bytes!(
+            "../../../packages/contracts/generated/validators-harness-attempt-verdict.mjs"
+        ),
+    ),
+    (
+        "validators-harness-worker-handoff.mjs",
+        include_bytes!(
+            "../../../packages/contracts/generated/validators-harness-worker-handoff.mjs"
+        ),
+    ),
+    (
+        "validators-harness-summary.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-harness-summary.mjs"),
     ),
 ];
 type FileIdentity = (u64, u64, u64, i64, i64, i64, i64, u64);
@@ -1338,7 +1382,7 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 const guards = await import(pathToFileURL(process.argv[1]).href);
 const fixtures = JSON.parse(process.argv[2]);
-assert.equal(Object.keys(guards).filter(name => name.startsWith('validate')).length, 28);
+assert.equal(Object.keys(guards).filter(name => name.startsWith('validate')).length, 37);
 for (const [name, value] of Object.entries(fixtures)) assert.equal(guards[`validate${name}`](value), true, name);
 const task = fixtures.Workplan.tasks[0];
 assert.equal(guards.validateTaskContract(task), true);
@@ -1363,7 +1407,7 @@ const requirements = fixtures.ExecutionRequirementsV2;
 for (const amount of ['01', '18446744073709551616', 9007199254740992]) {
   assert.equal(guards.validateExecutionRequirementsV2({...requirements,runner:{...requirements.runner,budget_requirement:{...requirements.runner.budget_requirement,amount}}}),false);
 }
-console.log('all 28 staged public guards passed real import, closed-input and precision checks');
+console.log('all 37 staged public guards passed real import, closed-input and precision checks');
 "#;
         let stdout_path = root.path().join("node-guard-stdout.log");
         let stderr_path = root.path().join("node-guard-stderr.log");
@@ -1423,7 +1467,7 @@ console.log('all 28 staged public guards passed real import, closed-input and pr
             "real staged guard smoke failed: {}",
             read_output(&stderr_path)?
         );
-        assert!(read_output(&stdout_path)?.contains("all 28 staged public guards passed"));
+        assert!(read_output(&stdout_path)?.contains("all 37 staged public guards passed"));
         Ok(())
     }
 

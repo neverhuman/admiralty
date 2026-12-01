@@ -1,6 +1,7 @@
 //! Operator operations, bounded authenticated agent tools and an isolated demo.
 mod agent_tools;
 mod brief;
+mod check_run;
 mod diagnostics;
 mod fleet_ops;
 mod live;
@@ -49,7 +50,7 @@ use std::{
 
 type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
-const SCHEMA_FILES: [&str; 28] = [
+const SCHEMA_FILES: &[&str] = &[
     "task-contract.schema.json",
     "coordination-message.schema.json",
     "domain-event.schema.json",
@@ -78,6 +79,15 @@ const SCHEMA_FILES: [&str; 28] = [
     "execution-requirements-v2.schema.json",
     "execution-requirements-capsule-binding.schema.json",
     "task-interface-contract-v2.schema.json",
+    "harness-order-spec.schema.json",
+    "harness-plan-proposal.schema.json",
+    "harness-order-record.schema.json",
+    "harness-lane-record.schema.json",
+    "harness-attempt-record.schema.json",
+    "harness-agent-event.schema.json",
+    "harness-attempt-verdict.schema.json",
+    "harness-worker-handoff.schema.json",
+    "harness-summary.schema.json",
 ];
 
 #[derive(Parser)]
@@ -238,6 +248,11 @@ enum Command {
         listen: SocketAddr,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=3600))]
         timeout_seconds: u64,
+    },
+    /// Run deterministic verification check wrappers (e.g. --require-output).
+    Check {
+        #[command(subcommand)]
+        command: check_run::CheckCommand,
     },
 }
 
@@ -746,9 +761,37 @@ fn schema_documents() -> CliResult<Vec<(&'static str, Vec<u8>)>> {
         serde_json::to_value(schemars::schema_for!(
             admiralty_core::interface_compatibility::TaskInterfaceContractV2
         ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessOrderSpec
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessPlanProposal
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessOrderRecord
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessLaneRecord
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessAttemptRecord
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessAgentEvent
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessAttemptVerdict
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessWorkerHandoff
+        ))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::harness::HarnessSummary
+        ))?,
     ];
     SCHEMA_FILES
-        .into_iter()
+        .iter()
+        .copied()
         .zip(schemas)
         .map(|(name, schema)| {
             let mut bytes = serde_json::to_vec_pretty(&schema)?;
@@ -774,7 +817,7 @@ fn check_schemas(directory: &Path) -> CliResult<()> {
     let generated = tempfile::tempdir()?;
     export_schemas(generated.path())?;
     let mut drift = Vec::new();
-    for name in SCHEMA_FILES {
+    for &name in SCHEMA_FILES {
         match fs::read(directory.join(name)) {
             Ok(actual) if actual == fs::read(generated.path().join(name))? => {}
             _ => drift.push(name),
@@ -1451,6 +1494,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                 return Err(invalid(format!("{listen} did not report ready")));
             }
         }
+        Command::Check { command } => {
+            tokio::task::spawn_blocking(move || check_run::run(command)).await??;
+        }
     }
     Ok(())
 }
@@ -1659,6 +1705,51 @@ mod tests {
         public_contract_fixture::<admiralty_core::interface_compatibility::TaskInterfaceContractV2>(
             &fixtures,
             "TaskInterfaceContractV2",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessOrderSpec>(
+            &fixtures,
+            "HarnessOrderSpec",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessPlanProposal>(
+            &fixtures,
+            "HarnessPlanProposal",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessOrderRecord>(
+            &fixtures,
+            "HarnessOrderRecord",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessLaneRecord>(
+            &fixtures,
+            "HarnessLaneRecord",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessAttemptRecord>(
+            &fixtures,
+            "HarnessAttemptRecord",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessAgentEvent>(
+            &fixtures,
+            "HarnessAgentEvent",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessAttemptVerdict>(
+            &fixtures,
+            "HarnessAttemptVerdict",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessWorkerHandoff>(
+            &fixtures,
+            "HarnessWorkerHandoff",
+            true,
+        )?;
+        public_contract_fixture::<admiralty_core::harness::HarnessSummary>(
+            &fixtures,
+            "HarnessSummary",
             true,
         )?;
         admiralty_core::coordination::envelope::CoordinationEnvelopeV2::parse(
