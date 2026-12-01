@@ -12,7 +12,12 @@ export type RouteName =
   | "incidents"
   | "models"
   | "git"
-  | "atlas";
+  | "atlas"
+  | "orders"
+  | "order"
+  | "agents"
+  | "worktrees"
+  | "attention";
 const names = new Set<RouteName>([
   "brief",
   "detail",
@@ -27,6 +32,11 @@ const names = new Set<RouteName>([
   "models",
   "git",
   "atlas",
+  "orders",
+  "order",
+  "agents",
+  "worktrees",
+  "attention",
 ]);
 export function parseRoute(hash: string): {
   name: RouteName;
