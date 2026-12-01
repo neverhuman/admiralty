@@ -13,6 +13,7 @@ pub mod native_recovery;
 #[cfg(unix)]
 mod node;
 pub mod ops;
+mod order_cmd;
 mod preview;
 mod provider_cmd;
 mod release_evidence;
@@ -259,6 +260,11 @@ enum Command {
     Provider {
         #[command(subcommand)]
         command: provider_cmd::ProviderCommand,
+    },
+    /// Submit, plan, approve, run, inspect, or cancel autonomous harness work orders.
+    Order {
+        #[command(subcommand)]
+        command: order_cmd::OrderCommand,
     },
 }
 
@@ -1505,6 +1511,9 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Provider { command } => {
             tokio::task::spawn_blocking(move || provider_cmd::run(command)).await??;
+        }
+        Command::Order { command } => {
+            tokio::task::spawn_blocking(move || order_cmd::run(command)).await??;
         }
     }
     Ok(())

@@ -105,6 +105,8 @@ fn default_true() -> bool {
 #[derive(Debug, Default, Deserialize)]
 struct Script {
     #[serde(default)]
+    match_env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     observed_model: Option<String>,
@@ -142,6 +144,20 @@ fn load_script() -> Result<Script, String> {
             .map_err(|err| format!("invalid FAKE_AGENT_SCRIPT array JSON: {err}"))?;
         if scripts.is_empty() {
             return Ok(Script::default());
+        }
+        let has_matchers = scripts.iter().any(|s| !s.match_env.is_empty());
+        if has_matchers {
+            if let Some(pos) = scripts.iter().position(|s| {
+                !s.match_env.is_empty()
+                    && s.match_env
+                        .iter()
+                        .all(|(k, expected)| env::var(k).ok().as_deref() == Some(expected.as_str()))
+            }) {
+                return Ok(scripts.swap_remove(pos));
+            }
+            if let Some(pos) = scripts.iter().position(|s| s.match_env.is_empty()) {
+                return Ok(scripts.swap_remove(pos));
+            }
         }
         let idx = next_invocation_index();
         let chosen = idx.min(scripts.len() - 1);

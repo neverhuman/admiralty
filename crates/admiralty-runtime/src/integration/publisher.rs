@@ -79,6 +79,17 @@ pub trait Forge {
         repository: &str,
         request: &PublicationRequest,
     ) -> std::result::Result<EffectObservation, String>;
+    /// Opens a pull request for `head_branch -> base_branch` (never force-pushes).
+    fn open_pull(
+        &mut self,
+        _repository: &str,
+        _head_branch: &str,
+        _base_branch: &str,
+        _title: &str,
+        _body: &str,
+    ) -> std::result::Result<u64, String> {
+        Err("open_pull is not supported by this forge implementation".into())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -488,4 +499,417 @@ pub(crate) fn valid_repository(repository: &str) -> bool {
                 && p.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
+}
+
+/// Real GitHub CLI (`gh`) forge implementation using argv-only commands,
+/// rebase-only exact-head merges (`--rebase --match-head-commit`), and bounded capture.
+#[derive(Clone, Debug)]
+pub struct GhForge {
+    pub gh_program: PathBuf,
+    pub working_dir: PathBuf,
+}
+
+impl GhForge {
+    pub fn new(working_dir: PathBuf) -> Self {
+        Self {
+            gh_program: PathBuf::from("/usr/bin/gh"),
+            working_dir,
+        }
+    }
+
+    fn run_gh(&self, args: &[&str]) -> std::result::Result<String, String> {
+        let out = std::process::Command::new(&self.gh_program)
+            .args(args)
+            .current_dir(&self.working_dir)
+            .stdin(std::process::Stdio::null())
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|err| format!("failed to spawn gh: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "gh {:?} failed (code {:?}): {}",
+                args,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+impl Forge for GhForge {
+    fn observe(
+        &mut self,
+        repository: &str,
+        pull: u64,
+    ) -> std::result::Result<ForgeObservation, String> {
+        let pr_str = pull.to_string();
+        let raw = self.run_gh(&[
+            "pr",
+            "view",
+            &pr_str,
+            "--repo",
+            repository,
+            "--json",
+            "state,headRefOid,baseRefName,baseRefOid,reviews,statusCheckRollup",
+        ])?;
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid gh pr view json: {e}"))?;
+        let head = val
+            .get("headRefOid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let base_ref = val
+            .get("baseRefName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main")
+            .to_owned();
+        let base_oid = val
+            .get("baseRefOid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let open = val.get("state").and_then(|v| v.as_str()) == Some("OPEN");
+
+        let mut checks = Vec::new();
+        if let Some(arr) = val.get("statusCheckRollup").and_then(|v| v.as_array()) {
+            for item in arr {
+                let name = item
+                    .get("name")
+                    .or_else(|| item.get("context"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let conclusion = item
+                    .get("conclusion")
+                    .or_else(|| item.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let state = match conclusion {
+                    "SUCCESS" | "NEUTRAL" | "SKIPPED" => CheckState::Passed,
+                    "PENDING" | "IN_PROGRESS" | "QUEUED" | "" => CheckState::Pending,
+                    "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" => CheckState::Failed,
+                    _ => CheckState::Unknown,
+                };
+                if !name.is_empty() {
+                    checks.push(CheckEvidence {
+                        check_id: name.clone(),
+                        head: head.clone(),
+                        state,
+                        provenance_ref: format!("gh:{repository}#{pull}:{name}"),
+                    });
+                }
+            }
+        }
+        Ok(ForgeObservation {
+            repository: repository.to_owned(),
+            target_ref: format!("refs/heads/{base_ref}"),
+            pull_request: pull,
+            head,
+            base: base_oid,
+            open,
+            approvals: Vec::new(),
+            checks,
+        })
+    }
+
+    fn merge_rebase(
+        &mut self,
+        repository: &str,
+        request: &PublicationRequest,
+    ) -> std::result::Result<(), String> {
+        let pr_str = request.pull_request.to_string();
+        // Strictly rebase-only with exact head SHA match — no squash, merge commit, or admin bypass.
+        self.run_gh(&[
+            "pr",
+            "merge",
+            &pr_str,
+            "--repo",
+            repository,
+            "--rebase",
+            "--match-head-commit",
+            &request.expected_head,
+            "--delete-branch",
+        ])?;
+        Ok(())
+    }
+
+    fn reconcile(
+        &mut self,
+        repository: &str,
+        request: &PublicationRequest,
+    ) -> std::result::Result<EffectObservation, String> {
+        let pr_str = request.pull_request.to_string();
+        let raw = self.run_gh(&[
+            "pr",
+            "view",
+            &pr_str,
+            "--repo",
+            repository,
+            "--json",
+            "state,headRefOid,mergeCommit",
+        ])?;
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid gh reconcile json: {e}"))?;
+        let state = val.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        let head = val
+            .get("headRefOid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if state == "MERGED" {
+            let commit = val
+                .get("mergeCommit")
+                .and_then(|m| m.get("oid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&head)
+                .to_owned();
+            Ok(EffectObservation::Applied {
+                head,
+                commit,
+                provenance: format!("gh:{repository}#{}", request.pull_request),
+            })
+        } else if state == "CLOSED" {
+            Ok(EffectObservation::NoEffect {
+                provenance: format!("gh:{repository}#{}:closed", request.pull_request),
+            })
+        } else {
+            Ok(EffectObservation::Unknown)
+        }
+    }
+
+    fn open_pull(
+        &mut self,
+        repository: &str,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> std::result::Result<u64, String> {
+        let mut tmp = tempfile::NamedTempFile::new()
+            .map_err(|e| format!("failed to create pr body temp file: {e}"))?;
+        tmp.write_all(body.as_bytes())
+            .map_err(|e| format!("failed to write pr body: {e}"))?;
+        let body_path = tmp.path().to_string_lossy().into_owned();
+        let out = self.run_gh(&[
+            "pr",
+            "create",
+            "--repo",
+            repository,
+            "--head",
+            head_branch,
+            "--base",
+            base_branch,
+            "--title",
+            title,
+            "--body-file",
+            &body_path,
+        ])?;
+        let url = out.trim();
+        let num_str = url
+            .rsplit('/')
+            .next()
+            .ok_or_else(|| format!("unexpected gh pr create output: {url}"))?;
+        num_str
+            .parse::<u64>()
+            .map_err(|_| format!("unable to parse PR number from `{url}`"))
+    }
+}
+
+/// Deterministic offline forge backed by a local bare git repository for CI and Gate 1 tests.
+///
+/// Supports opening pull requests, rebase fast-forward merges, base drift simulation,
+/// and lost-response reconciliation without network access.
+#[derive(Clone, Debug)]
+pub struct LocalPullRequest {
+    pub number: u64,
+    pub repository: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub head_oid: String,
+    pub base_oid: String,
+    pub title: String,
+    pub body: String,
+    pub open: bool,
+    pub merged_commit: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalForge {
+    pub bare_repo: PathBuf,
+    pub pulls: std::collections::BTreeMap<u64, LocalPullRequest>,
+    pub next_pr: u64,
+    pub simulate_lost_merge_response: bool,
+    pub required_checks_green: Vec<String>,
+}
+
+impl LocalForge {
+    pub fn new(bare_repo: PathBuf) -> Self {
+        Self {
+            bare_repo,
+            pulls: std::collections::BTreeMap::new(),
+            next_pr: 1,
+            simulate_lost_merge_response: false,
+            required_checks_green: Vec::new(),
+        }
+    }
+
+    fn git(&self, args: &[&str]) -> std::result::Result<String, String> {
+        let git_bin = [
+            "/usr/bin/git",
+            "/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .ok_or_else(|| "git not found".to_owned())?;
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(&self.bare_repo)
+            .stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .output()
+            .map_err(|e| format!("git spawn failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+}
+
+impl Forge for LocalForge {
+    fn open_pull(
+        &mut self,
+        repository: &str,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> std::result::Result<u64, String> {
+        let head_ref = format!("refs/heads/{head_branch}");
+        let base_ref = format!("refs/heads/{base_branch}");
+        let head_oid = self.git(&["rev-parse", "--verify", &head_ref])?;
+        let base_oid = self.git(&["rev-parse", "--verify", &base_ref])?;
+        let number = self.next_pr;
+        self.next_pr += 1;
+        self.pulls.insert(
+            number,
+            LocalPullRequest {
+                number,
+                repository: repository.to_owned(),
+                head_branch: head_branch.to_owned(),
+                base_branch: base_branch.to_owned(),
+                head_oid,
+                base_oid,
+                title: title.to_owned(),
+                body: body.to_owned(),
+                open: true,
+                merged_commit: None,
+            },
+        );
+        Ok(number)
+    }
+
+    fn observe(
+        &mut self,
+        repository: &str,
+        pull: u64,
+    ) -> std::result::Result<ForgeObservation, String> {
+        let pr = self
+            .pulls
+            .get(&pull)
+            .ok_or_else(|| format!("unknown local pull request #{pull}"))?;
+        let base_ref = format!("refs/heads/{}", pr.base_branch);
+        let live_base = self
+            .git(&["rev-parse", "--verify", &base_ref])
+            .unwrap_or_else(|_| pr.base_oid.clone());
+        let checks = self
+            .required_checks_green
+            .iter()
+            .map(|name| CheckEvidence {
+                check_id: name.clone(),
+                head: pr.head_oid.clone(),
+                state: CheckState::Passed,
+                provenance_ref: format!("local:{repository}#{pull}:{name}"),
+            })
+            .collect();
+        Ok(ForgeObservation {
+            repository: repository.to_owned(),
+            target_ref: base_ref,
+            pull_request: pull,
+            head: pr.head_oid.clone(),
+            base: live_base,
+            open: pr.open,
+            approvals: Vec::new(),
+            checks,
+        })
+    }
+
+    fn merge_rebase(
+        &mut self,
+        _repository: &str,
+        request: &PublicationRequest,
+    ) -> std::result::Result<(), String> {
+        let pr = self
+            .pulls
+            .get(&request.pull_request)
+            .cloned()
+            .ok_or_else(|| format!("unknown local pull request #{}", request.pull_request))?;
+        if !pr.open {
+            return Err("pull request is already closed".into());
+        }
+        if pr.head_oid != request.expected_head {
+            return Err("expected head mismatch".into());
+        }
+        let base_ref = format!("refs/heads/{}", pr.base_branch);
+        let live_base = self.git(&["rev-parse", "--verify", &base_ref])?;
+        if live_base != request.expected_base {
+            return Err(
+                "base branch moved; rebase onto latest base and open superseding PR".into(),
+            );
+        }
+        // Verify fast-forward ancestry (rebase-only — never creates a merge commit or force-pushes).
+        self.git(&["merge-base", "--is-ancestor", &live_base, &pr.head_oid])
+            .map_err(|_| "head is not rebased on top of current base".to_owned())?;
+        self.git(&["update-ref", &base_ref, &pr.head_oid, &live_base])?;
+        if let Some(entry) = self.pulls.get_mut(&request.pull_request) {
+            entry.open = false;
+            entry.merged_commit = Some(pr.head_oid);
+        }
+        if self.simulate_lost_merge_response {
+            return Err("simulated transport timeout after remote merge applied".into());
+        }
+        Ok(())
+    }
+
+    fn reconcile(
+        &mut self,
+        repository: &str,
+        request: &PublicationRequest,
+    ) -> std::result::Result<EffectObservation, String> {
+        let Some(pr) = self.pulls.get(&request.pull_request) else {
+            return Ok(EffectObservation::Unknown);
+        };
+        if let Some(commit) = &pr.merged_commit {
+            Ok(EffectObservation::Applied {
+                head: pr.head_oid.clone(),
+                commit: commit.clone(),
+                provenance: format!("local:{repository}#{}", pr.number),
+            })
+        } else if !pr.open {
+            Ok(EffectObservation::NoEffect {
+                provenance: format!("local:{repository}#{}:closed", pr.number),
+            })
+        } else {
+            Ok(EffectObservation::Unknown)
+        }
+    }
 }

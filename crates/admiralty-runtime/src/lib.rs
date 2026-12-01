@@ -2,6 +2,7 @@
 pub const MANAGED_EXECUTION_QUALIFIED: bool = false;
 
 pub mod agent_tools;
+pub mod contract_checks;
 pub mod execution;
 #[cfg(unix)]
 pub mod fleet;
