@@ -444,6 +444,33 @@ impl CaptainRunner {
         Ok((order, outcome.proposal, outcome.planner_runs))
     }
 
+    /// Submits an approved plan revision's tasks into `Store` without recording the
+    /// approval itself (for callers such as the HTTP route that record `ApprovePlan`).
+    pub fn submit_plan_tasks(
+        &self,
+        order_id: &str,
+        plan_revision: u32,
+    ) -> Result<(), CaptainError> {
+        let order = self.load_order(order_id)?;
+        let proposal = self.load_plan(order_id, plan_revision)?;
+        let lint =
+            admiralty_core::harness::lint_plan(&order.spec, &proposal, &self.config.lint_policy);
+        let mut cap_seq = self
+            .captain_seq
+            .lock()
+            .map_err(|_| CaptainError::Invalid("captain_seq poisoned".into()))?;
+        submit_approved_plan_tasks(
+            &self.store,
+            &order.spec,
+            &proposal,
+            &lint.topological_order,
+            &mut cap_seq,
+            "harness:trusted_local",
+            self.config.simulated,
+        )?;
+        Ok(())
+    }
+
     /// Approves a pending plan revision and submits its tasks into `Store`.
     pub fn approve_plan(
         &self,
