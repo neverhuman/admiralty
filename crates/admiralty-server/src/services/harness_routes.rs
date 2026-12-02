@@ -533,6 +533,16 @@ async fn approve_order(
         };
         let plan_revision = body.plan_revision.unwrap_or(default_rev);
         let expected_rev = body.expected_revision.unwrap_or(order.revision);
+        // Approving must also submit the plan's tasks (as `CaptainRunner::approve_plan`
+        // does); otherwise the order driver finds no schedulable tasks and blocks.
+        if order.state == HarnessOrderState::PlanReview {
+            let captain = admiral
+                .build_captain_runner()
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            captain
+                .submit_plan_tasks(&oid, plan_revision)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        }
         let now = admiral.clock().now_utc().to_rfc3339();
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
