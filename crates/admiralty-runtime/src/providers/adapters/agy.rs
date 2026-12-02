@@ -25,6 +25,9 @@ use admiralty_core::{
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
+/// Session-only (`--settings`, never persisted) allowlist for read-only agy runs.
+const AGY_READ_ONLY_SETTINGS: &str = r#"{"permissions":{"allow":["command(ls)","command(find)","command(cat)","command(head)","command(tail)","command(wc)","command(grep)","command(rg)","command(tree)","command(stat)","command(file)","command(pwd)","command(which)","command(git status)","command(git log)","command(git show)","command(git diff)","command(git ls-files)","command(git grep)","command(git rev-parse)","command(admiralty --help)","command(admiralty contracts)","command(admiralty order --help)","command(admiralty check)","command(echo)","command(jq)","command(sed -n)","command(python3 -m json.tool)","command(mkdir -p .admiralty/out)"]}}"#;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AgyAdapter;
 
@@ -96,6 +99,7 @@ impl ProviderAdapter for AgyAdapter {
             ("--json-schema", &["--json-schema"][..]),
             ("--conversation", &["--conversation", "--resume", "-r"][..]),
             ("--print-timeout", &["--print-timeout"][..]),
+            ("--settings", &["--settings"][..]),
         ] {
             if help_contains_any(&combined_help, aliases) {
                 flags.insert(canonical.to_owned());
@@ -177,9 +181,18 @@ impl ProviderAdapter for AgyAdapter {
 
         match req.permissions {
             PermissionProfile::ReadOnly => {
+                // `agy --mode plan` never writes files headlessly (it drafts its own
+                // implementation_plan.md and asks for approval), so a read-only planner
+                // could never produce `.admiralty/out/plan.json`. Use accept-edits plus a
+                // session-only allowlist of inspection commands; the harness still
+                // enforces read-only by rejecting and resetting any dirty tracked path.
                 if probe.has_flag("--mode") {
                     args.push("--mode".to_owned());
-                    args.push("plan".to_owned());
+                    args.push("accept-edits".to_owned());
+                }
+                if probe.has_flag("--settings") {
+                    args.push("--settings".to_owned());
+                    args.push(AGY_READ_ONLY_SETTINGS.to_owned());
                 }
             }
             PermissionProfile::WorkspaceWrite => {

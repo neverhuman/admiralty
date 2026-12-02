@@ -5,7 +5,7 @@
 use admiralty_core::harness::{HarnessAgentEventPayload, HarnessUsageTotals};
 use admiralty_runtime::{
     providers::adapter::{AgentLaunchRequest, ExitClass, ExitInfo, ParserSummary, ProviderAdapter},
-    session::{CaptureState, SessionHost},
+    session::{CaptureState, SessionError, SessionHost},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -301,9 +301,16 @@ fn run_pump_loop(cfg: PumpConfig) {
             }
         }
 
-        let status = cfg.host.status(&cfg.run_id);
-        let Ok(st) = status else {
-            break;
+        // `SessionHost::status` uses `try_lock` and reports `Busy` while the capture
+        // threads hold a session lock; that is transient, so retry instead of
+        // abandoning the run without an exit record.
+        let st = match cfg.host.status(&cfg.run_id) {
+            Ok(st) => st,
+            Err(SessionError::Busy) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => break,
         };
 
         // Deadline enforcement: terminate process group, mark timed_out.

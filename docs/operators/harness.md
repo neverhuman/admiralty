@@ -32,26 +32,27 @@ Verify configuration permissions, Git worktree health, host guard telemetry, and
 
 ```bash
 admiralty harness doctor --harness-config ~/.config/admiralty/harness.toml
-admiralty doctor --harness-config ~/.config/admiralty/harness.toml
-admiralty provider probe --models ~/.config/admiralty/models.json
-admiralty provider smoke --models ~/.config/admiralty/models.json --profile <profile-id>
+admiralty provider probe --registry ~/.config/admiralty/models.json
+admiralty provider smoke --registry ~/.config/admiralty/models.json --model <model-id>
 ```
 
 ## 3. Running Work Orders via CLI
 
 ```bash
-# Register or inspect configured projects and active worktrees
+# Inspect registered projects and active worktrees
 admiralty project list --harness-config ~/.config/admiralty/harness.toml
-admiralty project worktrees --harness-config ~/.config/admiralty/harness.toml
+admiralty project worktrees --harness-config ~/.config/admiralty/harness.toml [--project-id <project-id>]
 
-# Submit, plan, review/approve, execute, inspect, or cancel an order
-admiralty order submit --harness-config ~/.config/admiralty/harness.toml \
-  --project <project-id> --title "Implement feature X" --request "..."
-admiralty order plan --harness-config ~/.config/admiralty/harness.toml <order-id>
-admiralty order approve --harness-config ~/.config/admiralty/harness.toml <order-id>
-admiralty order run --harness-config ~/.config/admiralty/harness.toml <order-id>
-admiralty order status --harness-config ~/.config/admiralty/harness.toml <order-id>
-admiralty order cancel --harness-config ~/.config/admiralty/harness.toml <order-id>
+# Submit a HarnessOrderSpec JSON file, then plan, approve, inspect, or cancel it
+admiralty order submit --harness-config ~/.config/admiralty/harness.toml --order-file order.json
+admiralty order plan --harness-config ~/.config/admiralty/harness.toml --order-id <order-id>
+admiralty order approve --harness-config ~/.config/admiralty/harness.toml --order-id <order-id> [--plan-revision <n>]
+admiralty order status --harness-config ~/.config/admiralty/harness.toml --order-id <order-id>
+admiralty order cancel --harness-config ~/.config/admiralty/harness.toml --order-id <order-id>
+
+# Or run plan -> approve -> execute -> deliver in the foreground from a spec file.
+# `order run` takes --order-file and submits the spec itself; add --auto-approve to skip plan review.
+admiralty order run --harness-config ~/.config/admiralty/harness.toml --order-file order.json [--auto-approve]
 ```
 
 Each task executes in an isolated worktree (`adm/wo-<order>/t-<task>-a<n>`), seals commits with `Agent-Task` / `Agent-Model` / `Agent-Session` trailers, verifies checks in a clean detached verify lane, and advances `adm/wo-<order>/int` through the serialized merge train.
@@ -59,8 +60,8 @@ Each task executes in an isolated worktree (`adm/wo-<order>/t-<task>-a<n>`), sea
 ## 4. Running `admiraltyd` with the Harness API & Dashboard
 
 ```bash
-admiraltyd --bind 127.0.0.1:4242 \
-  --db ~/.local/share/admiralty/admiralty.db \
+admiraltyd --listen 127.0.0.1:4242 \
+  --database ~/.local/share/admiralty/admiralty.db \
   --token-file ~/.config/admiralty/api.token \
   --harness-config ~/.config/admiralty/harness.toml
 ```
