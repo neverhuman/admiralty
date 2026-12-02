@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const PLANNER_PROMPT_TEMPLATE: &str = include_str!("../prompts/planner.md");
+pub const PLAN_PROPOSAL_SCHEMA: &str =
+    include_str!("../../../schemas/harness-plan-proposal.schema.json");
 pub const WORKER_PROMPT_TEMPLATE: &str = include_str!("../prompts/worker.md");
 pub const REVIEWER_PROMPT_TEMPLATE: &str = include_str!("../prompts/reviewer.md");
 pub const CAPTAIN_DECISION_PROMPT_TEMPLATE: &str = include_str!("../prompts/captain_decision.md");
@@ -69,6 +71,12 @@ pub fn render_planner_brief(
         allowed_check_programs.join(", "),
         protected_paths.join(", "),
     ));
+    // Give planners the exact output contract instead of making them discover it.
+    out.push_str(
+        "\n## `.admiralty/out/plan.json` JSON Schema (`HarnessPlanProposal`)\n\n```json\n",
+    );
+    out.push_str(PLAN_PROPOSAL_SCHEMA.trim_end());
+    out.push_str("\n```\n");
     if !repo_map.trim().is_empty() {
         out.push_str("\n## Repository Map\n\n```\n");
         out.push_str(repo_map);
