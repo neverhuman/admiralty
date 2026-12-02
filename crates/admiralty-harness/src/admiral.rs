@@ -1169,13 +1169,17 @@ impl Admiral {
                 };
                 match order.state {
                     HarnessOrderState::Planning => {
-                        let _ = captain.plan_order(&oid);
+                        if let Err(e) = captain.plan_order(&oid) {
+                            eprintln!("harness.driver order={oid} phase=plan error={e}");
+                        }
                     }
                     HarnessOrderState::Running
                     | HarnessOrderState::Integrating
                     | HarnessOrderState::Delivering => match &adm_blocking.forge {
                         AdmiralForge::None => {
-                            let _ = captain.run_to_completion::<GhForge>(&oid, None, None);
+                            if let Err(e) = captain.run_to_completion::<GhForge>(&oid, None, None) {
+                                eprintln!("harness.driver order={oid} phase=run error={e}");
+                            }
                         }
                         AdmiralForge::Gh => {
                             let work_dir = order
@@ -1192,11 +1196,16 @@ impl Admiral {
                                 })
                                 .unwrap_or_else(|| adm_blocking.config.state_dir.clone());
                             let mut gh = GhForge::new(work_dir);
-                            let _ = captain.run_to_completion(&oid, Some(&mut gh), None);
+                            if let Err(e) = captain.run_to_completion(&oid, Some(&mut gh), None) {
+                                eprintln!("harness.driver order={oid} phase=run error={e}");
+                            }
                         }
                         AdmiralForge::Local(local) => {
-                            if let Ok(mut guard) = local.lock() {
-                                let _ = captain.run_to_completion(&oid, Some(&mut *guard), None);
+                            if let Ok(mut guard) = local.lock()
+                                && let Err(e) =
+                                    captain.run_to_completion(&oid, Some(&mut *guard), None)
+                            {
+                                eprintln!("harness.driver order={oid} phase=run error={e}");
                             }
                         }
                     },
