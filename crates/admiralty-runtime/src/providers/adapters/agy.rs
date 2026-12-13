@@ -183,16 +183,18 @@ impl ProviderAdapter for AgyAdapter {
             PermissionProfile::ReadOnly => {
                 // `agy --mode plan` never writes files headlessly (it drafts its own
                 // implementation_plan.md and asks for approval), so a read-only planner
-                // could never produce `.admiralty/out/plan.json`. Use accept-edits plus a
-                // session-only allowlist of inspection commands; the harness still
-                // enforces read-only by rejecting and resetting any dirty tracked path.
+                // could never produce `.admiralty/out/plan.json`. Switch to `accept-edits`
+                // ONLY when the probed binary also supports `--settings` so the session-only
+                // inspection allowlist is enforced; otherwise stay fail-closed in `plan`.
                 if probe.has_flag("--mode") {
                     args.push("--mode".to_owned());
-                    args.push("accept-edits".to_owned());
-                }
-                if probe.has_flag("--settings") {
-                    args.push("--settings".to_owned());
-                    args.push(AGY_READ_ONLY_SETTINGS.to_owned());
+                    if probe.has_flag("--settings") {
+                        args.push("accept-edits".to_owned());
+                        args.push("--settings".to_owned());
+                        args.push(AGY_READ_ONLY_SETTINGS.to_owned());
+                    } else {
+                        args.push("plan".to_owned());
+                    }
                 }
             }
             PermissionProfile::WorkspaceWrite => {
@@ -509,5 +511,131 @@ impl EventParser for AgyEventParser {
         }
         self.summary.usage = self.usage.totals();
         self.summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ModelSpec;
+    use admiralty_core::harness::HarnessRole;
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    fn test_request(tmp: &Path, permissions: PermissionProfile) -> AgentLaunchRequest {
+        let lane_root = tmp.join("lane");
+        let spool_dir = tmp.join("spool");
+        let gh_dir = tmp.join("gh");
+        std::fs::create_dir_all(&lane_root).expect("lane");
+        std::fs::create_dir_all(&spool_dir).expect("spool");
+        std::fs::create_dir_all(&gh_dir).expect("gh");
+        AgentLaunchRequest {
+            run_id: "plan-test-a1".into(),
+            role: HarnessRole::Planner,
+            model: ModelSpec {
+                id: "agy-test".into(),
+                label: "AGY Test".into(),
+                provider: Provider::AgyCli,
+                provider_model: "agy-model".into(),
+                tier: 1,
+                enabled: true,
+                node_id: None,
+                endpoint: None,
+                credential_file_ref: None,
+                max_concurrency: 1,
+                capabilities: BTreeSet::new(),
+                task_max_attempts: 2,
+                escalate_to: None,
+                roles: BTreeSet::new(),
+                pool: None,
+                effort: Some("high".into()),
+                efforts: vec!["high".into()],
+                program: None,
+                fallback_profiles: Vec::new(),
+            },
+            effort: "high".into(),
+            lane_root: lane_root.clone(),
+            cwd: lane_root,
+            spool_dir,
+            brief_rel_path: ".admiralty/brief.md".into(),
+            permissions,
+            allow_bypass: false,
+            allow_unknown_dialect: false,
+            session: SessionMode::Fresh,
+            output_schema_path: None,
+            max_turns: None,
+            max_budget_microusd: None,
+            mcp_config: None,
+            extra_read_dirs: Vec::new(),
+            project_env: BTreeMap::new(),
+            auth_env_passthrough: Vec::new(),
+            gh_empty_config_dir: gh_dir,
+        }
+    }
+
+    fn test_probe(program: PathBuf, has_settings: bool) -> ProbeReport {
+        let mut flags: BTreeSet<String> =
+            ["-p", "--output-format", "--model", "--effort", "--mode"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        if has_settings {
+            flags.insert("--settings".to_owned());
+        }
+        ProbeReport {
+            provider: Provider::AgyCli,
+            program,
+            status: ProbeStatus::Ready,
+            observed_version: Some("1.0.0".into()),
+            capabilities: ProbeCapabilities {
+                stream_json: true,
+                supports_resume: false,
+                supports_output_schema: false,
+                supports_budget_cap: false,
+                supports_turn_cap: false,
+                supports_mcp_config: false,
+                supported_permissions: [PermissionProfile::ReadOnly].into_iter().collect(),
+                detected_flags: flags,
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agy_read_only_uses_accept_edits_only_when_settings_supported() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let prog = tmp.path().join("agy");
+        std::fs::write(&prog, "#!/bin/sh\n").expect("prog");
+        let req = test_request(tmp.path(), PermissionProfile::ReadOnly);
+        let probe = test_probe(prog, true);
+
+        let plan = AgyAdapter
+            .build_launch(&req, &probe)
+            .expect("launch with settings");
+        let args = &plan.spec.args;
+        assert!(args.windows(2).any(|w| w == ["--mode", "accept-edits"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--settings", AGY_READ_ONLY_SETTINGS])
+        );
+    }
+
+    #[test]
+    fn agy_read_only_fails_closed_to_plan_without_settings_flag() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let prog = tmp.path().join("agy");
+        std::fs::write(&prog, "#!/bin/sh\n").expect("prog");
+        let req = test_request(tmp.path(), PermissionProfile::ReadOnly);
+        let probe = test_probe(prog, false);
+
+        let plan = AgyAdapter
+            .build_launch(&req, &probe)
+            .expect("launch without settings");
+        let args = &plan.spec.args;
+        assert!(args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(
+            !args.iter().any(|a| a == "accept-edits"),
+            "ReadOnly must never escalate to accept-edits without --settings: {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "--settings"));
     }
 }
