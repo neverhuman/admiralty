@@ -186,3 +186,18 @@ CREATE TABLE IF NOT EXISTS harness_events (
 
 CREATE INDEX IF NOT EXISTS idx_harness_events_order
     ON harness_events(order_id, seq);
+
+CREATE TABLE IF NOT EXISTS harness_role_spend (
+    run_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    started_utc TEXT NOT NULL,
+    settled_utc TEXT,
+    FOREIGN KEY(order_id) REFERENCES harness_orders(order_id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_harness_role_spend_order
+    ON harness_role_spend(order_id, state);

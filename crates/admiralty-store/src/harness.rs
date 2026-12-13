@@ -11,7 +11,7 @@ use admiralty_core::{
     harness::{
         HARNESS_SCHEMA_VERSION, HarnessAttemptRecord, HarnessAttemptState, HarnessAttemptVerdict,
         HarnessLaneRecord, HarnessLaneState, HarnessOrderEvent, HarnessOrderRecord,
-        HarnessOrderSpec, HarnessOrderState, HarnessPlanProposal, HarnessRejectReason,
+        HarnessOrderSpec, HarnessOrderState, HarnessPlanProposal, HarnessRejectReason, HarnessRole,
         HarnessUsageTotals, attempt_transition, order_transition,
     },
     interfaces::DecimalU64,
@@ -79,6 +79,36 @@ pub struct HarnessEventRow {
     pub observed_utc: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessRoleSpendState {
+    Running,
+    Settled,
+}
+
+impl HarnessRoleSpendState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Settled => "settled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessRoleSpendRow {
+    pub run_id: String,
+    pub order_id: String,
+    pub role: HarnessRole,
+    pub profile_id: String,
+    pub state: HarnessRoleSpendState,
+    pub ceiling_microusd: DecimalU64,
+    pub usage: HarnessUsageTotals,
+    pub started_utc: String,
+    pub settled_utc: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessSummaryCounts {
@@ -141,6 +171,20 @@ pub enum HarnessCommand {
     },
     SettleWorker {
         attempt_id: AttemptId,
+        usage: HarnessUsageTotals,
+    },
+    ReserveRoleSpend {
+        run_id: String,
+        order_id: String,
+        role: HarnessRole,
+        profile_id: String,
+        verifying_attempt_id: Option<AttemptId>,
+        expected_revision: DecimalU64,
+        expected_captain_epoch: DecimalU64,
+        ceiling_microusd: DecimalU64,
+    },
+    SettleRoleSpend {
+        run_id: String,
         usage: HarnessUsageTotals,
     },
     UpdateAttempt {
@@ -240,6 +284,9 @@ pub enum HarnessQuery {
         order_id: String,
         task_id: Option<TaskId>,
     },
+    ListRoleSpend {
+        order_id: String,
+    },
     ListActiveAttempts,
     ListRecentAttempts {
         limit: usize,
@@ -276,6 +323,7 @@ pub enum HarnessQueryResult {
     Plan(Option<(HarnessPlanProposal, bool)>),
     Lanes(Vec<HarnessLaneRecord>),
     Attempts(Vec<HarnessAttemptRecord>),
+    RoleSpend(Vec<HarnessRoleSpendRow>),
     Verdicts(Vec<HarnessAttemptVerdict>),
     MergeQueue(Vec<HarnessMergeEntry>),
     Pool(Option<HarnessPoolRow>),
@@ -468,6 +516,84 @@ pub(crate) fn apply_in_transaction(
     Ok(receipt)
 }
 
+fn role_as_str(role: HarnessRole) -> &'static str {
+    match role {
+        HarnessRole::Admiral => "admiral",
+        HarnessRole::Planner => "planner",
+        HarnessRole::Captain => "captain",
+        HarnessRole::Worker => "worker",
+        HarnessRole::Reviewer => "reviewer",
+    }
+}
+
+fn load_role_spend_tx(tx: &Transaction<'_>, order_id: &str) -> Result<Vec<HarnessRoleSpendRow>> {
+    let mut stmt = tx.prepare(
+        "SELECT record_json FROM harness_role_spend WHERE order_id = ?1
+         ORDER BY started_utc ASC, rowid ASC",
+    )?;
+    let mut runs = Vec::new();
+    for row in stmt.query_map([order_id], |row| row.get::<_, String>(0))? {
+        runs.push(serde_json::from_str(&row?)?);
+    }
+    Ok(runs)
+}
+
+/// Computes the exact remaining order spend ceiling (`microusd`) for a billable
+/// role launch. Any active or unsettled launch, missing cost receipt, attempt
+/// cap exhaustion, or arithmetic underflow returns `None` (fail-closed).
+///
+/// For [`HarnessRole::Reviewer`], `verifying_attempt_id` may identify the
+/// worker attempt currently being verified, provided that worker attempt has
+/// already settled its usage (`cost_known == true`).
+pub fn order_allowance(
+    order: &HarnessOrderRecord,
+    attempts: &[HarnessAttemptRecord],
+    role_runs: &[HarnessRoleSpendRow],
+    role: HarnessRole,
+    verifying_attempt_id: Option<&AttemptId>,
+) -> Option<u64> {
+    let state_ok = match role {
+        HarnessRole::Planner => order.state == HarnessOrderState::Planning,
+        HarnessRole::Worker | HarnessRole::Reviewer | HarnessRole::Captain => {
+            order.state == HarnessOrderState::Running
+        }
+        HarnessRole::Admiral => false,
+    };
+    if !state_ok {
+        return None;
+    }
+    if role == HarnessRole::Worker
+        && attempts.len() >= order.spec.budget.max_total_attempts as usize
+    {
+        return None;
+    }
+    if role != HarnessRole::Reviewer && verifying_attempt_id.is_some() {
+        return None;
+    }
+    let mut remaining = order.spec.budget.max_cost_microusd.get();
+    for attempt in attempts {
+        let allow_active = role == HarnessRole::Reviewer
+            && verifying_attempt_id.is_some_and(|id| id == &attempt.attempt_id);
+        if attempt.order_id != order.order_id
+            || (attempt.state.is_active() && !allow_active)
+            || !attempt.usage.cost_known
+        {
+            return None;
+        }
+        remaining = remaining.checked_sub(attempt.usage.cost_microusd.as_ref()?.get())?;
+    }
+    for run in role_runs {
+        if run.order_id != order.order_id
+            || run.state != HarnessRoleSpendState::Settled
+            || !run.usage.cost_known
+        {
+            return None;
+        }
+        remaining = remaining.checked_sub(run.usage.cost_microusd.as_ref()?.get())?;
+    }
+    (remaining > 0).then_some(remaining)
+}
+
 /// A worker reserves the remaining order balance until a final cost is
 /// observed. A crash, missing usage, or an active attempt holds the balance.
 /// Count every launch, even if the provider failure does not consume a retry.
@@ -475,22 +601,7 @@ pub fn worker_allowance(
     order: &HarnessOrderRecord,
     attempts: &[HarnessAttemptRecord],
 ) -> Option<u64> {
-    if order.state != HarnessOrderState::Running
-        || attempts.len() >= order.spec.budget.max_total_attempts as usize
-    {
-        return None;
-    }
-    let mut remaining = order.spec.budget.max_cost_microusd.get();
-    for attempt in attempts {
-        if attempt.order_id != order.order_id
-            || attempt.state.is_active()
-            || !attempt.usage.cost_known
-        {
-            return None;
-        }
-        remaining = remaining.checked_sub(attempt.usage.cost_microusd.as_ref()?.get())?;
-    }
-    (remaining > 0).then_some(remaining)
+    order_allowance(order, attempts, &[], HarnessRole::Worker, None)
 }
 
 fn apply_command_tx(
@@ -868,12 +979,17 @@ fn apply_command_tx(
             {
                 return Err(StoreError::Invalid("invalid worker usage receipt".into()));
             }
-            let raw: String = tx.query_row(
-                "SELECT record_json FROM harness_attempts WHERE attempt_id = ?1",
-                [attempt_id.as_str()],
-                |row| row.get(0),
-            )?;
-            let mut attempt: HarnessAttemptRecord = serde_json::from_str(&raw)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT record_json FROM harness_attempts WHERE attempt_id = ?1",
+                    [attempt_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut attempt: HarnessAttemptRecord =
+                serde_json::from_str(&raw.ok_or_else(|| {
+                    StoreError::Invalid(format!("unknown attempt {attempt_id}"))
+                })?)?;
             if attempt.state != HarnessAttemptState::Running
                 || attempt.usage != HarnessUsageTotals::default()
             {
@@ -902,11 +1018,13 @@ fn apply_command_tx(
             for row in stmt.query_map([&attempt.order_id], |row| row.get::<_, String>(0))? {
                 prior.push(serde_json::from_str(&row?)?);
             }
+            let role_runs = load_role_spend_tx(tx, &attempt.order_id)?;
             if order.revision != *expected_revision
                 || order.captain_epoch != *expected_captain_epoch
                 || attempt.state != HarnessAttemptState::Running
                 || attempt.usage != HarnessUsageTotals::default()
-                || worker_allowance(&order, &prior) != Some(ceiling_microusd.get())
+                || order_allowance(&order, &prior, &role_runs, HarnessRole::Worker, None)
+                    != Some(ceiling_microusd.get())
             {
                 return Err(StoreError::Invalid(
                     "worker budget or order authority changed".into(),
@@ -922,6 +1040,128 @@ fn apply_command_tx(
                 },
                 now,
             )?
+        }
+        HarnessCommand::ReserveRoleSpend {
+            run_id,
+            order_id,
+            role,
+            profile_id,
+            verifying_attempt_id,
+            expected_revision,
+            expected_captain_epoch,
+            ceiling_microusd,
+        } => {
+            validate_command_id(run_id)?;
+            if command_id != format!("reserve-role-{run_id}")
+                || profile_id.trim().is_empty()
+                || profile_id.chars().any(char::is_control)
+                || !matches!(
+                    role,
+                    HarnessRole::Planner | HarnessRole::Reviewer | HarnessRole::Captain
+                )
+            {
+                return Err(StoreError::Invalid("invalid role spend reservation".into()));
+            }
+            let order = load_order_tx(tx, order_id)?;
+            let mut stmt =
+                tx.prepare("SELECT record_json FROM harness_attempts WHERE order_id = ?1")?;
+            let mut prior = Vec::new();
+            for row in stmt.query_map([order_id], |row| row.get::<_, String>(0))? {
+                prior.push(serde_json::from_str(&row?)?);
+            }
+            let role_runs = load_role_spend_tx(tx, order_id)?;
+            if order.revision != *expected_revision
+                || order.captain_epoch != *expected_captain_epoch
+                || order_allowance(
+                    &order,
+                    &prior,
+                    &role_runs,
+                    *role,
+                    verifying_attempt_id.as_ref(),
+                ) != Some(ceiling_microusd.get())
+            {
+                return Err(StoreError::Invalid(
+                    "role budget or order authority changed".into(),
+                ));
+            }
+            let record = HarnessRoleSpendRow {
+                run_id: run_id.clone(),
+                order_id: order_id.clone(),
+                role: *role,
+                profile_id: profile_id.clone(),
+                state: HarnessRoleSpendState::Running,
+                ceiling_microusd: ceiling_microusd.clone(),
+                usage: HarnessUsageTotals::default(),
+                started_utc: now.clone(),
+                settled_utc: None,
+            };
+            let record_json = serde_json::to_string(&record)?;
+            tx.execute(
+                "INSERT INTO harness_role_spend(
+                    run_id, order_id, role, profile_id, state, record_json, started_utc, settled_utc
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+                params![
+                    &record.run_id,
+                    &record.order_id,
+                    role_as_str(record.role),
+                    &record.profile_id,
+                    record.state.as_str(),
+                    record_json,
+                    &record.started_utc,
+                ],
+            )
+            .map_err(map_constraint_error)?;
+            let detail = serde_json::to_value(&record)?;
+            let seq =
+                append_harness_event(tx, Some(order_id), "role_spend_reserved", &detail, now)?;
+            (seq, detail)
+        }
+        HarnessCommand::SettleRoleSpend { run_id, usage } => {
+            if command_id != format!("usage-role-{run_id}")
+                || usage.cost_known != usage.cost_microusd.is_some()
+            {
+                return Err(StoreError::Invalid("invalid role usage receipt".into()));
+            }
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT record_json FROM harness_role_spend WHERE run_id = ?1",
+                    [run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut record: HarnessRoleSpendRow =
+                serde_json::from_str(&raw.ok_or_else(|| {
+                    StoreError::Invalid(format!("unknown role spend run {run_id}"))
+                })?)?;
+            if record.state != HarnessRoleSpendState::Running
+                || record.usage != HarnessUsageTotals::default()
+            {
+                return Err(StoreError::Invalid("role usage already closed".into()));
+            }
+            record.state = HarnessRoleSpendState::Settled;
+            record.usage = usage.clone();
+            record.settled_utc = Some(now.clone());
+            let record_json = serde_json::to_string(&record)?;
+            tx.execute(
+                "UPDATE harness_role_spend
+                 SET state = ?1, record_json = ?2, settled_utc = ?3
+                 WHERE run_id = ?4",
+                params![
+                    record.state.as_str(),
+                    record_json,
+                    record.settled_utc.as_deref(),
+                    run_id,
+                ],
+            )?;
+            let detail = serde_json::to_value(&record)?;
+            let seq = append_harness_event(
+                tx,
+                Some(&record.order_id),
+                "role_spend_settled",
+                &detail,
+                now,
+            )?;
+            (seq, detail)
         }
         HarnessCommand::StartAttempt { attempt } => {
             attempt
@@ -1387,6 +1627,20 @@ pub(crate) fn query(conn: &Connection, query: &HarnessQuery) -> Result<HarnessQu
                 attempts.push(serde_json::from_str(&json)?);
             }
             Ok(HarnessQueryResult::Attempts(attempts))
+        }
+        HarnessQuery::ListRoleSpend { order_id } => {
+            let mut stmt = conn.prepare(
+                "SELECT record_json FROM harness_role_spend WHERE order_id = ?1
+                 ORDER BY started_utc ASC, rowid ASC",
+            )?;
+            let jsons: Vec<String> = stmt
+                .query_map([order_id], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut runs = Vec::with_capacity(jsons.len());
+            for json in jsons {
+                runs.push(serde_json::from_str(&json)?);
+            }
+            Ok(HarnessQueryResult::RoleSpend(runs))
         }
         HarnessQuery::ListActiveAttempts => {
             let mut stmt = conn.prepare(

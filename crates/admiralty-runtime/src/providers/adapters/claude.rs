@@ -404,27 +404,34 @@ impl ClaudeEventParser {
                 {
                     self.summary.provider_session_id = Some(sid.to_owned());
                 }
-                if let Some(u) = value.get("usage") {
-                    let cost_microusd = value
-                        .get("total_cost_usd")
-                        .and_then(Value::as_f64)
-                        .and_then(usd_to_microusd);
+                let cost_microusd = value
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .and_then(usd_to_microusd);
+                if value.get("usage").is_some() || cost_microusd.is_some() {
+                    let u = value.get("usage");
                     let cost_known = cost_microusd.is_some();
                     let sample = HarnessUsageTotals {
                         input_tokens: DecimalU64::new(
-                            u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                        ),
-                        cached_input_tokens: DecimalU64::new(
-                            u.get("cache_read_input_tokens")
-                                .or_else(|| u.get("cached_input_tokens"))
+                            u.and_then(|obj| obj.get("input_tokens"))
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0),
                         ),
+                        cached_input_tokens: DecimalU64::new(
+                            u.and_then(|obj| {
+                                obj.get("cache_read_input_tokens")
+                                    .or_else(|| obj.get("cached_input_tokens"))
+                            })
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        ),
                         output_tokens: DecimalU64::new(
-                            u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            u.and_then(|obj| obj.get("output_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
                         ),
                         reasoning_output_tokens: DecimalU64::new(
-                            u.get("reasoning_output_tokens")
+                            u.and_then(|obj| obj.get("reasoning_output_tokens"))
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0),
                         ),
@@ -513,5 +520,151 @@ impl EventParser for ClaudeEventParser {
         }
         self.summary.usage = self.usage.totals();
         self.summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ModelSpec;
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    fn test_probe(with_budget_flag: bool) -> ProbeReport {
+        let mut flags = BTreeSet::from([
+            "-p".to_owned(),
+            "--output-format".to_owned(),
+            "--permission-mode".to_owned(),
+            "--model".to_owned(),
+            "--effort".to_owned(),
+        ]);
+        if with_budget_flag {
+            flags.insert("--max-budget-usd".to_owned());
+        }
+        ProbeReport {
+            provider: Provider::ClaudeCli,
+            program: PathBuf::from("/usr/bin/claude"),
+            status: ProbeStatus::Ready,
+            observed_version: Some("2.1.316 (Claude Code)".into()),
+            capabilities: ProbeCapabilities {
+                stream_json: true,
+                supports_resume: true,
+                supports_output_schema: true,
+                supports_budget_cap: with_budget_flag,
+                supports_turn_cap: true,
+                supports_mcp_config: true,
+                supported_permissions: BTreeSet::from([
+                    PermissionProfile::ReadOnly,
+                    PermissionProfile::WorkspaceWrite,
+                ]),
+                detected_flags: flags,
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    fn test_req(max_budget_microusd: Option<u64>) -> AgentLaunchRequest {
+        AgentLaunchRequest {
+            run_id: "claude-budget-test".into(),
+            role: admiralty_core::harness::HarnessRole::Worker,
+            model: ModelSpec {
+                id: "claude-1".into(),
+                label: "Claude".into(),
+                provider: Provider::ClaudeCli,
+                provider_model: "claude-sonnet-4-6".into(),
+                tier: 1,
+                enabled: true,
+                node_id: None,
+                endpoint: None,
+                credential_file_ref: None,
+                max_concurrency: 1,
+                capabilities: BTreeSet::from(["coding".into()]),
+                task_max_attempts: 1,
+                escalate_to: None,
+                roles: BTreeSet::from(["worker".into()]),
+                pool: None,
+                effort: Some("medium".into()),
+                efforts: vec!["medium".into()],
+                program: Some(PathBuf::from("/usr/bin/claude")),
+                fallback_profiles: Vec::new(),
+            },
+            effort: "medium".into(),
+            lane_root: PathBuf::from("/tmp/lane"),
+            cwd: PathBuf::from("/tmp/lane"),
+            spool_dir: PathBuf::from("/tmp/spool"),
+            brief_rel_path: ".admiralty/brief.md".into(),
+            permissions: PermissionProfile::WorkspaceWrite,
+            allow_bypass: false,
+            allow_unknown_dialect: false,
+            session: SessionMode::Fresh,
+            output_schema_path: None,
+            max_turns: None,
+            max_budget_microusd,
+            mcp_config: None,
+            extra_read_dirs: Vec::new(),
+            project_env: BTreeMap::new(),
+            auth_env_passthrough: Vec::new(),
+            gh_empty_config_dir: PathBuf::from("/tmp/gh"),
+        }
+    }
+
+    #[test]
+    fn claude_budget_formats_exact_six_decimals_and_fails_closed() {
+        let adapter = ClaudeAdapter;
+        let probe = test_probe(true);
+
+        let plan = adapter
+            .build_launch(&test_req(Some(249_999)), &probe)
+            .expect("exact sub-dollar ceiling");
+        let idx = plan
+            .spec
+            .args
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .expect("budget flag");
+        assert_eq!(plan.spec.args[idx + 1], "0.249999");
+
+        let plan2 = adapter
+            .build_launch(&test_req(Some(1_000_005)), &probe)
+            .expect("exact dollar+micro ceiling");
+        let idx2 = plan2
+            .spec
+            .args
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .expect("budget flag");
+        assert_eq!(plan2.spec.args[idx2 + 1], "1.000005");
+
+        assert!(matches!(
+            adapter.build_launch(&test_req(Some(0)), &probe),
+            Err(AdapterError::MissingFlag(flag)) if flag == "--max-budget-usd"
+        ));
+        assert!(matches!(
+            adapter.build_launch(&test_req(Some(1_000)), &test_probe(false)),
+            Err(AdapterError::MissingFlag(flag)) if flag == "--max-budget-usd"
+        ));
+    }
+
+    #[test]
+    fn claude_parser_captures_error_cost_without_usage_and_leaves_missing_cost_unknown() {
+        let mut with_cost = Box::new(ClaudeEventParser::default());
+        with_cost.push(
+            OutputStream::Stdout,
+            b"{\"type\":\"result\",\"is_error\":true,\"result\":\"budget hit\",\"total_cost_usd\":0.123456}\n",
+        );
+        let summary = with_cost.finish();
+        assert!(summary.usage.cost_known);
+        assert_eq!(
+            summary.usage.cost_microusd.as_ref().map(DecimalU64::get),
+            Some(123_456)
+        );
+
+        let mut without_cost = Box::new(ClaudeEventParser::default());
+        without_cost.push(
+            OutputStream::Stdout,
+            b"{\"type\":\"result\",\"is_error\":true,\"result\":\"crash\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}\n",
+        );
+        let summary2 = without_cost.finish();
+        assert!(!summary2.usage.cost_known);
+        assert_eq!(summary2.usage.cost_microusd, None);
     }
 }

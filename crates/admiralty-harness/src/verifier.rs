@@ -4,7 +4,9 @@
 use crate::{
     authority::{DecisionLedger, HARNESS_VERIFIER_PRODUCER},
     briefs::render_reviewer_brief,
-    executor::{ExecError, Executor, LocalExecutor, StartRunRequest},
+    executor::{
+        ExecError, Executor, LocalExecutor, StartRunRequest, reserve_role_spend, settle_role_spend,
+    },
 };
 use admiralty_core::{
     AttemptId, CandidateDecisionEvidence, CheckSpec, PrincipalId, TaskContract, content_digest,
@@ -23,7 +25,7 @@ use admiralty_runtime::{
 };
 use admiralty_store::{
     Store, StoreError,
-    harness::{HarnessCommand, HarnessCommandEnvelope},
+    harness::{HarnessCommand, HarnessCommandEnvelope, HarnessQuery, HarnessQueryResult},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -230,15 +232,36 @@ pub fn verify_candidate_in_clean_lane(
     };
 
     if accepted && let Some(rev_cfg) = reviewer {
-        let diff_text = git_show_diff(verify_lane_path, candidate_commit);
-        let brief = render_reviewer_brief(contract, &diff_text);
-        let review_file = verify_lane_path.join(REVIEW_OUTPUT_REL_PATH);
-        let _ = fs::remove_file(&review_file);
+        let HarnessQueryResult::Order(Some(order)) =
+            store.harness_query(HarnessQuery::GetOrder {
+                order_id: order_id.to_owned(),
+            })?
+        else {
+            return Err(VerifyError::Invalid(format!(
+                "unknown order `{order_id}` for reviewer budget check"
+            )));
+        };
         let run_id = format!(
             "review-{}-{}",
             attempt_id.as_str(),
             &candidate_commit[..8.min(candidate_commit.len())]
         );
+        let ceiling = reserve_role_spend(
+            store,
+            &order,
+            HarnessRole::Reviewer,
+            &run_id,
+            rev_cfg.model,
+            rev_cfg.probe,
+            Some(attempt_id),
+            &Utc::now().to_rfc3339(),
+        )
+        .map_err(VerifyError::Invalid)?;
+
+        let diff_text = git_show_diff(verify_lane_path, candidate_commit);
+        let brief = render_reviewer_brief(contract, &diff_text);
+        let review_file = verify_lane_path.join(REVIEW_OUTPUT_REL_PATH);
+        let _ = fs::remove_file(&review_file);
         let _handle = rev_cfg.executor.start(StartRunRequest {
             run_id: run_id.clone(),
             role: HarnessRole::Reviewer,
@@ -255,7 +278,7 @@ pub fn verify_candidate_in_clean_lane(
             probe: rev_cfg.probe.clone(),
             output_schema_path: None,
             max_turns: Some(10),
-            max_budget_microusd: None,
+            max_budget_microusd: Some(ceiling),
             mcp_config: None,
             extra_read_dirs: Vec::new(),
             project_env: rev_cfg.project_env.clone(),
@@ -263,9 +286,16 @@ pub fn verify_candidate_in_clean_lane(
             deadline_override: Some(rev_cfg.deadline),
             stall_timeout_override: Some(Duration::from_secs(120)),
         })?;
-        let _ = rev_cfg
+        let exit = rev_cfg
             .executor
             .wait_for_exit(&run_id, rev_cfg.deadline + Duration::from_secs(5))?;
+        settle_role_spend(
+            store,
+            &run_id,
+            &rev_cfg.model.provider,
+            &exit.usage,
+            &Utc::now().to_rfc3339(),
+        )?;
         if let Ok(raw) = fs::read_to_string(&review_file)
             && let Ok(rv) = serde_json::from_str::<ReviewVerdict>(&raw)
             && rv.verdict == "request_changes"

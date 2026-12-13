@@ -9,14 +9,22 @@ use crate::{
         spawn_event_pump,
     },
 };
-use admiralty_core::harness::HarnessRole;
+use admiralty_core::{
+    AttemptId,
+    harness::{HarnessOrderRecord, HarnessRole, HarnessUsageTotals},
+    interfaces::DecimalU64,
+};
 use admiralty_runtime::{
-    models::ModelSpec,
+    models::{ModelSpec, Provider},
     providers::adapter::{
         AdapterError, AdapterRegistry, AgentLaunchRequest, PermissionProfile, ProbeReport,
         SessionMode,
     },
     session::{LaunchSpec, SessionError, SessionHost, SessionLimits},
+};
+use admiralty_store::{
+    Store, StoreError,
+    harness::{HarnessCommand, HarnessCommandEnvelope, HarnessQuery, HarnessQueryResult},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -567,4 +575,128 @@ fn write_file_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+fn role_label(role: HarnessRole) -> &'static str {
+    match role {
+        HarnessRole::Admiral => "admiral",
+        HarnessRole::Planner => "planner",
+        HarnessRole::Captain => "captain",
+        HarnessRole::Worker => "worker",
+        HarnessRole::Reviewer => "reviewer",
+    }
+}
+
+/// Returns `true` only when the provider and its probed binary are proven to
+/// enforce `--max-budget-usd` (or are the offline non-billable `Provider::Fake`).
+pub(crate) fn provider_enforces_budget_cap(model: &ModelSpec, probe: &ProbeReport) -> bool {
+    probe.provider == model.provider
+        && probe.capabilities.supports_budget_cap
+        && matches!(model.provider, Provider::Fake | Provider::ClaudeCli)
+}
+
+/// Normalizes usage reported by a completed run for durable budget settlement.
+/// `Provider::Fake` launches no billable provider, so omitted cost defaults to 0.
+/// Real billable providers with missing cost remain `cost_known = false` so
+/// further spend stays blocked fail-closed.
+pub(crate) fn settle_usage_for_provider(
+    provider: &Provider,
+    usage: &HarnessUsageTotals,
+) -> HarnessUsageTotals {
+    let mut settled = usage.clone();
+    if *provider == Provider::Fake && settled.cost_microusd.is_none() {
+        settled.cost_microusd = Some(DecimalU64::new(0));
+        settled.cost_known = true;
+    }
+    settled
+}
+
+/// Reserves the remaining order budget ceiling for a non-worker billable role
+/// (`Planner`, `Reviewer`, `Captain`) in the sole-writer SQLite `Store`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_role_spend(
+    store: &Store,
+    order: &HarnessOrderRecord,
+    role: HarnessRole,
+    run_id: &str,
+    model: &ModelSpec,
+    probe: &ProbeReport,
+    verifying_attempt_id: Option<&AttemptId>,
+    observed_utc: &str,
+) -> Result<u64, String> {
+    let label = role_label(role);
+    if !provider_enforces_budget_cap(model, probe) {
+        return Err(format!(
+            "{label} provider cannot enforce the spending limit"
+        ));
+    }
+    let HarnessQueryResult::Attempts(prior) = store
+        .harness_query(HarnessQuery::ListAttempts {
+            order_id: order.order_id.clone(),
+            task_id: None,
+        })
+        .map_err(|err| format!("failed to query worker spend history: {err}"))?
+    else {
+        return Err("missing worker spend history".into());
+    };
+    let HarnessQueryResult::RoleSpend(role_runs) = store
+        .harness_query(HarnessQuery::ListRoleSpend {
+            order_id: order.order_id.clone(),
+        })
+        .map_err(|err| format!("failed to query role spend history: {err}"))?
+    else {
+        return Err("missing role spend history".into());
+    };
+    let Some(ceiling) = admiralty_store::harness::order_allowance(
+        order,
+        &prior,
+        &role_runs,
+        role,
+        verifying_attempt_id,
+    ) else {
+        return Err(format!(
+            "{label} budget exhausted or previous cost unresolved"
+        ));
+    };
+    let receipt = store
+        .harness(HarnessCommandEnvelope {
+            command_id: format!("reserve-role-{run_id}"),
+            observed_utc: observed_utc.to_owned(),
+            command: HarnessCommand::ReserveRoleSpend {
+                run_id: run_id.to_owned(),
+                order_id: order.order_id.clone(),
+                role,
+                profile_id: model.id.clone(),
+                verifying_attempt_id: verifying_attempt_id.cloned(),
+                expected_revision: order.revision.clone(),
+                expected_captain_epoch: order.captain_epoch.clone(),
+                ceiling_microusd: DecimalU64::new(ceiling),
+            },
+        })
+        .map_err(|err| format!("{label} budget reservation failed: {err}"))?;
+    if receipt.duplicate {
+        return Err(format!("{label} reservation already consumed"));
+    }
+    Ok(ceiling)
+}
+
+/// Persists durable spend settlement for a reserved non-worker role run using
+/// its canonical `usage-role-{run_id}` command ID.
+pub(crate) fn settle_role_spend(
+    store: &Store,
+    run_id: &str,
+    provider: &Provider,
+    usage: &HarnessUsageTotals,
+    observed_utc: &str,
+) -> Result<(), StoreError> {
+    let settled = settle_usage_for_provider(provider, usage);
+    let _ = store.harness(HarnessCommandEnvelope {
+        command_id: format!("usage-role-{run_id}"),
+        observed_utc: observed_utc.to_owned(),
+        command: HarnessCommand::SettleRoleSpend {
+            run_id: run_id.to_owned(),
+            usage: settled,
+        },
+    })?;
+    Ok(())
 }

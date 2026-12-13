@@ -5,13 +5,15 @@
 use crate::{
     baseline::{BaselineError, BaselineProjectContext, BaselineReport, run_plan_baseline},
     briefs::{format_lint_diagnostics, render_planner_brief},
-    executor::{ExecError, Executor, LocalExecutor, StartRunRequest},
+    executor::{
+        ExecError, Executor, LocalExecutor, StartRunRequest, reserve_role_spend, settle_role_spend,
+    },
 };
 use admiralty_core::{
     DomainEvent, ProjectId, SourceIdentity,
     harness::{
-        HarnessLaneKind, HarnessLintPolicy, HarnessLintReport, HarnessOrderSpec,
-        HarnessPlanProposal, HarnessRole, lint_plan,
+        HarnessLaneKind, HarnessLintPolicy, HarnessLintReport, HarnessOrderRecord,
+        HarnessOrderSpec, HarnessPlanProposal, HarnessRole, lint_plan,
     },
 };
 use admiralty_runtime::{
@@ -94,12 +96,14 @@ pub struct PlannerOutcome {
 /// `config.max_repairs` bounded repair rounds. Refuses plans if the planner
 /// mutates any file outside `.admiralty/`.
 pub fn propose_plan(
+    store: &Store,
     executor: &LocalExecutor,
     wt_mgr: &WorktreeManager,
-    spec: &HarnessOrderSpec,
+    order: &HarnessOrderRecord,
     targets: &[PlannerTargetRepo],
     config: &PlannerConfig,
 ) -> Result<PlannerOutcome, PlannerError> {
+    let spec = &order.spec;
     let primary = targets
         .first()
         .ok_or_else(|| PlannerError::Invalid("order requires at least one target".into()))?;
@@ -153,10 +157,29 @@ pub fn propose_plan(
         let mut planner_runs = 0_u32;
 
         for attempt in 1..=max_attempts {
-            planner_runs += 1;
             // Clean any prior `.admiralty/out/plan.json` before launching repair attempt.
             let plan_file = primary_lane.worktree_path.join(PLAN_OUTPUT_REL_PATH);
             let _ = fs::remove_file(&plan_file);
+
+            let run_id = format!(
+                "plan-{}-r{}-a{}",
+                spec.order_id,
+                order.revision.get(),
+                attempt
+            );
+            let ceiling = reserve_role_spend(
+                store,
+                order,
+                HarnessRole::Planner,
+                &run_id,
+                &config.model,
+                &config.probe,
+                None,
+                &Utc::now().to_rfc3339(),
+            )
+            .map_err(PlannerError::Invalid)?;
+
+            planner_runs += 1;
 
             let brief = render_planner_brief(
                 spec,
@@ -166,7 +189,6 @@ pub fn propose_plan(
                 &repo_map,
                 &repair_diagnostics,
             );
-            let run_id = format!("plan-{}-a{}", spec.order_id, attempt);
             let mut env = config.project_env.clone();
             env.insert("ADMIRALTY_PLAN_ATTEMPT".into(), attempt.to_string());
             env.insert(
@@ -190,7 +212,7 @@ pub fn propose_plan(
                 probe: config.probe.clone(),
                 output_schema_path: None,
                 max_turns: Some(25),
-                max_budget_microusd: None,
+                max_budget_microusd: Some(ceiling),
                 mcp_config: None,
                 extra_read_dirs: extra_read_dirs.clone(),
                 project_env: env,
@@ -199,8 +221,15 @@ pub fn propose_plan(
                 stall_timeout_override: Some(Duration::from_secs(300)),
             })?;
 
-            let _exit =
+            let exit =
                 executor.wait_for_exit(&run_id, config.deadline + Duration::from_secs(10))?;
+            settle_role_spend(
+                store,
+                &run_id,
+                &config.model.provider,
+                &exit.usage,
+                &Utc::now().to_rfc3339(),
+            )?;
 
             // Enforce strict read-only rule: planner MUST NOT mutate anything outside `.admiralty/`.
             if let Some(dirty) = dirty_paths_outside_admiralty(&primary_lane.worktree_path) {
