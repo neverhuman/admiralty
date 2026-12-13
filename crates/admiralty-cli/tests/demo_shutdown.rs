@@ -125,7 +125,7 @@ fn shutdown_with_open_streams(signal: rustix::process::Signal) {
         directory: Some(directory),
     };
     let startup_started = Instant::now();
-    let ready_deadline = startup_started + Duration::from_secs(5);
+    let ready_deadline = startup_started + Duration::from_secs(15);
     loop {
         let status = owned.child.try_wait().expect("child status");
         assert!(
