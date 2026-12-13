@@ -185,11 +185,16 @@ impl ProviderAdapter for ClaudeAdapter {
             return Err(AdapterError::MissingFlag("--effort".into()));
         }
 
-        if let Some(budget_microusd) = req.max_budget_microusd
-            && probe.has_flag("--max-budget-usd")
-        {
+        if let Some(budget_microusd) = req.max_budget_microusd {
+            if !probe.has_flag("--max-budget-usd") || budget_microusd == 0 {
+                return Err(AdapterError::MissingFlag("--max-budget-usd".into()));
+            }
             args.push("--max-budget-usd".to_owned());
-            args.push(format!("{:.4}", budget_microusd as f64 / 1_000_000.0));
+            args.push(format!(
+                "{}.{:06}",
+                budget_microusd / 1_000_000,
+                budget_microusd % 1_000_000
+            ));
         }
         if let Some(max_turns) = req.max_turns
             && probe.has_flag("--max-turns")

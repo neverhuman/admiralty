@@ -12,7 +12,7 @@ use admiralty_core::{
         HARNESS_SCHEMA_VERSION, HarnessAttemptRecord, HarnessAttemptState, HarnessAttemptVerdict,
         HarnessLaneRecord, HarnessLaneState, HarnessOrderEvent, HarnessOrderRecord,
         HarnessOrderSpec, HarnessOrderState, HarnessPlanProposal, HarnessRejectReason,
-        attempt_transition, order_transition,
+        HarnessUsageTotals, attempt_transition, order_transition,
     },
     interfaces::DecimalU64,
 };
@@ -132,6 +132,16 @@ pub enum HarnessCommand {
     },
     StartAttempt {
         attempt: HarnessAttemptRecord,
+    },
+    ReserveWorker {
+        attempt: HarnessAttemptRecord,
+        expected_revision: DecimalU64,
+        expected_captain_epoch: DecimalU64,
+        ceiling_microusd: DecimalU64,
+    },
+    SettleWorker {
+        attempt_id: AttemptId,
+        usage: HarnessUsageTotals,
     },
     UpdateAttempt {
         attempt_id: AttemptId,
@@ -456,6 +466,31 @@ pub(crate) fn apply_in_transaction(
         params![&envelope.command_id, &request_digest, response_json, now],
     )?;
     Ok(receipt)
+}
+
+/// A worker reserves the remaining order balance until a final cost is
+/// observed. A crash, missing usage, or an active attempt holds the balance.
+/// Count every launch, even if the provider failure does not consume a retry.
+pub fn worker_allowance(
+    order: &HarnessOrderRecord,
+    attempts: &[HarnessAttemptRecord],
+) -> Option<u64> {
+    if order.state != HarnessOrderState::Running
+        || attempts.len() >= order.spec.budget.max_total_attempts as usize
+    {
+        return None;
+    }
+    let mut remaining = order.spec.budget.max_cost_microusd.get();
+    for attempt in attempts {
+        if attempt.order_id != order.order_id
+            || attempt.state.is_active()
+            || !attempt.usage.cost_known
+        {
+            return None;
+        }
+        remaining = remaining.checked_sub(attempt.usage.cost_microusd.as_ref()?.get())?;
+    }
+    (remaining > 0).then_some(remaining)
 }
 
 fn apply_command_tx(
@@ -825,6 +860,68 @@ fn apply_command_tx(
             let detail = serde_json::to_value(&lane)?;
             let seq = append_harness_event(tx, Some(&lane.order_id), "lane_updated", &detail, now)?;
             (seq, detail)
+        }
+        HarnessCommand::SettleWorker { attempt_id, usage } => {
+            // Canonical command ID makes exact replay safe and conflicting totals an error.
+            if command_id != format!("usage-{attempt_id}")
+                || usage.cost_known != usage.cost_microusd.is_some()
+            {
+                return Err(StoreError::Invalid("invalid worker usage receipt".into()));
+            }
+            let raw: String = tx.query_row(
+                "SELECT record_json FROM harness_attempts WHERE attempt_id = ?1",
+                [attempt_id.as_str()],
+                |row| row.get(0),
+            )?;
+            let mut attempt: HarnessAttemptRecord = serde_json::from_str(&raw)?;
+            if attempt.state != HarnessAttemptState::Running
+                || attempt.usage != HarnessUsageTotals::default()
+            {
+                return Err(StoreError::Invalid("worker usage already closed".into()));
+            }
+            attempt.usage = usage.clone();
+            tx.execute(
+                "UPDATE harness_attempts SET record_json = ?1 WHERE attempt_id = ?2",
+                params![serde_json::to_string(&attempt)?, attempt_id.as_str()],
+            )?;
+            let detail = serde_json::to_value(&attempt)?;
+            let seq =
+                append_harness_event(tx, Some(&attempt.order_id), "worker_usage", &detail, now)?;
+            (seq, detail)
+        }
+        HarnessCommand::ReserveWorker {
+            attempt,
+            expected_revision,
+            expected_captain_epoch,
+            ceiling_microusd,
+        } => {
+            let order = load_order_tx(tx, &attempt.order_id)?;
+            let mut stmt =
+                tx.prepare("SELECT record_json FROM harness_attempts WHERE order_id = ?1")?;
+            let mut prior = Vec::new();
+            for row in stmt.query_map([&attempt.order_id], |row| row.get::<_, String>(0))? {
+                prior.push(serde_json::from_str(&row?)?);
+            }
+            if order.revision != *expected_revision
+                || order.captain_epoch != *expected_captain_epoch
+                || attempt.state != HarnessAttemptState::Running
+                || attempt.usage != HarnessUsageTotals::default()
+                || worker_allowance(&order, &prior) != Some(ceiling_microusd.get())
+            {
+                return Err(StoreError::Invalid(
+                    "worker budget or order authority changed".into(),
+                ));
+            }
+            // Same sole-writer transaction as the balance read. The running
+            // attempt itself is the durable reservation.
+            apply_command_tx(
+                tx,
+                command_id,
+                &HarnessCommand::StartAttempt {
+                    attempt: attempt.clone(),
+                },
+                now,
+            )?
         }
         HarnessCommand::StartAttempt { attempt } => {
             attempt

@@ -38,7 +38,7 @@ use admiralty_runtime::{
     contract_checks::CheckRunConfig,
     integration::publisher::Forge,
     models::{
-        CapacitySnapshot, FailureReason, ModelRegistry, ModelSpec, SelectionOutcome,
+        CapacitySnapshot, FailureReason, ModelRegistry, ModelSpec, Provider, SelectionOutcome,
         SelectionRequest,
     },
     providers::adapter::{PermissionProfile, ProbeReport, SessionMode},
@@ -693,19 +693,25 @@ impl CaptainRunner {
                     continue;
                 }
 
-                // Budget check before launching next attempt.
-                if u64::from(report.worker_launches)
-                    >= u64::from(order.spec.budget.max_total_attempts)
-                {
-                    let _ = self.transition_order(
+                let HarnessQueryResult::Attempts(prior) =
+                    self.store.harness_query(HarnessQuery::ListAttempts {
+                        order_id: order_id.to_owned(),
+                        task_id: None,
+                    })?
+                else {
+                    return Err(CaptainError::Invalid("missing worker spend history".into()));
+                };
+                let Some(ceiling) = admiralty_store::harness::worker_allowance(&order, &prior)
+                else {
+                    self.transition_order(
                         &order,
                         format!("budget-block-{order_id}-r{}", order.revision.get()),
                         HarnessOrderEvent::Block {
-                            reason: "order max_total_attempts budget exhausted".into(),
+                            reason: "worker budget exhausted or previous cost unresolved".into(),
                         },
                     )?;
                     continue;
-                }
+                };
 
                 let task = ready_tasks[0];
                 steps_taken += 1;
@@ -743,6 +749,19 @@ impl CaptainRunner {
                 let probe = self.config.probes.get(&model.id).cloned().ok_or_else(|| {
                     CaptainError::Invalid(format!("missing probe report for model `{}`", model.id))
                 })?;
+                if probe.provider != model.provider
+                    || !probe.capabilities.supports_budget_cap
+                    || !matches!(model.provider, Provider::Fake | Provider::ClaudeCli)
+                {
+                    self.transition_order(
+                        &order,
+                        format!("uncapped-{order_id}-r{}", order.revision.get()),
+                        HarnessOrderEvent::Block {
+                            reason: "worker provider cannot enforce the spending limit".into(),
+                        },
+                    )?;
+                    continue;
+                }
                 let effort = model
                     .effort
                     .clone()
@@ -818,10 +837,13 @@ impl CaptainRunner {
                     .clone();
                 self.claim_and_start_task(order_id, &contract, &attempt_id)?;
 
-                self.store.harness(HarnessCommandEnvelope {
+                let reservation = self.store.harness(HarnessCommandEnvelope {
                     command_id: format!("start-attempt-{}", attempt_id.as_str()),
                     observed_utc: self.clock.now_utc().to_rfc3339(),
-                    command: HarnessCommand::StartAttempt {
+                    command: HarnessCommand::ReserveWorker {
+                        expected_revision: order.revision.clone(),
+                        expected_captain_epoch: order.captain_epoch.clone(),
+                        ceiling_microusd: DecimalU64::new(ceiling),
                         attempt: HarnessAttemptRecord {
                             schema_version: HARNESS_SCHEMA_VERSION,
                             attempt_id: attempt_id.clone(),
@@ -844,6 +866,12 @@ impl CaptainRunner {
                         },
                     },
                 })?;
+
+                if reservation.duplicate {
+                    return Err(CaptainError::Invalid(
+                        "worker reservation already consumed".into(),
+                    ));
+                }
 
                 // Build worker brief with accepted dependency handoffs, prior failure digest, and operator notes.
                 let dep_handoffs: Vec<(String, String, String)> = task
@@ -895,7 +923,7 @@ impl CaptainRunner {
                     probe,
                     output_schema_path: None,
                     max_turns: None,
-                    max_budget_microusd: None,
+                    max_budget_microusd: Some(ceiling),
                     mcp_config: None,
                     extra_read_dirs: Vec::new(),
                     project_env: env,
@@ -907,6 +935,21 @@ impl CaptainRunner {
                 let exit_rec = self
                     .executor
                     .wait_for_exit(&run_id, proj.worker_deadline + Duration::from_secs(10))?;
+
+                let mut usage = exit_rec.usage.clone();
+                if model.provider == Provider::Fake && usage.cost_microusd.is_none() {
+                    // The offline test adapter launches no billable provider.
+                    usage.cost_microusd = Some(DecimalU64::new(0));
+                    usage.cost_known = true;
+                }
+                self.store.harness(HarnessCommandEnvelope {
+                    command_id: format!("usage-{attempt_id}"),
+                    observed_utc: self.clock.now_utc().to_rfc3339(),
+                    command: HarnessCommand::SettleWorker {
+                        attempt_id: attempt_id.clone(),
+                        usage,
+                    },
+                })?;
 
                 let handoff = fs::read_to_string(lane.worktree_path.join(HANDOFF_REL_PATH))
                     .ok()
