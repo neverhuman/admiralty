@@ -42,6 +42,8 @@ pub struct HypotheticalOrder {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityWhatIfPreview {
     pub non_preemptive: bool,
+    pub delayed_by_host_guard: bool,
+    pub serialized_orders: Vec<String>,
     pub baseline_granted_orders: Vec<String>,
     pub preview_granted_orders: Vec<String>,
     pub baseline: AllocationOutcome,
@@ -146,6 +148,10 @@ pub fn collapse_blockers(
 
 /// Evaluates a purely hypothetical, non-preemptive capacity what-if preview by
 /// running [`allocate_slots`] twice against **cloned** [`DeficitState`] snapshots.
+///
+/// Mirrors `Admiral::schedule_tick`: when `delayed_by_host_guard` is `true`
+/// (`!host.healthy`), both baseline and preview emit empty grants.
+#[allow(clippy::too_many_arguments)]
 pub fn preview_capacity_what_if(
     demands: &[OrderDemand],
     active_usage: &ActiveUsage,
@@ -154,7 +160,23 @@ pub fn preview_capacity_what_if(
     input: &CapacityWhatIfInput,
     attention: &[HarnessAttentionItem],
     orders: &[HarnessOrderRecord],
+    delayed_by_host_guard: bool,
+    serialized_orders: Vec<String>,
 ) -> CapacityWhatIfPreview {
+    let blocker_groups = collapse_blockers(attention, orders);
+    if delayed_by_host_guard {
+        return CapacityWhatIfPreview {
+            non_preemptive: true,
+            delayed_by_host_guard: true,
+            serialized_orders,
+            baseline_granted_orders: Vec::new(),
+            preview_granted_orders: Vec::new(),
+            baseline: AllocationOutcome::default(),
+            preview: AllocationOutcome::default(),
+            blocker_groups,
+        };
+    }
+
     let mut baseline_deficit = base_deficit.clone();
     let baseline = allocate_slots(demands, active_usage, base_cfg, &mut baseline_deficit);
 
@@ -193,10 +215,11 @@ pub fn preview_capacity_what_if(
 
     let baseline_granted_orders = baseline.grants.iter().map(|g| g.order_id.clone()).collect();
     let preview_granted_orders = preview.grants.iter().map(|g| g.order_id.clone()).collect();
-    let blocker_groups = collapse_blockers(attention, orders);
 
     CapacityWhatIfPreview {
         non_preemptive: true,
+        delayed_by_host_guard: false,
+        serialized_orders,
         baseline_granted_orders,
         preview_granted_orders,
         baseline,
@@ -256,9 +279,13 @@ mod tests {
             },
             &[],
             &[],
+            false,
+            Vec::new(),
         );
 
         assert!(result.non_preemptive);
+        assert!(!result.delayed_by_host_guard);
+        assert!(result.serialized_orders.is_empty());
         assert_eq!(deficit, before, "what-if must not mutate base deficit");
         let base_slots: u16 = result.baseline.grants.iter().map(|g| g.slots).sum();
         let preview_slots: u16 = result.preview.grants.iter().map(|g| g.slots).sum();
@@ -268,5 +295,157 @@ mod tests {
             result.preview_granted_orders.first().map(String::as_str),
             Some("wo-2")
         );
+
+        let degraded = preview_capacity_what_if(
+            &demands,
+            &ActiveUsage::default(),
+            &cfg,
+            &deficit,
+            &CapacityWhatIfInput {
+                target_order_id: Some("wo-2".into()),
+                extra_order: None,
+                boost_priority: Some(9),
+                override_max_workers: Some(4),
+            },
+            &[],
+            &[],
+            true,
+            vec!["wo-2".into()],
+        );
+        assert!(degraded.delayed_by_host_guard);
+        assert_eq!(degraded.serialized_orders, vec!["wo-2".to_owned()]);
+        assert!(degraded.baseline.grants.is_empty());
+        assert!(degraded.preview.grants.is_empty());
+        assert!(degraded.baseline_granted_orders.is_empty());
+        assert!(degraded.preview_granted_orders.is_empty());
+    }
+
+    #[test]
+    fn what_if_exercises_fixed_capacity_displacement_occupied_leases_and_pool_exhaustion() {
+        let p_alpha = ProjectId::new("alpha").expect("pid");
+        let p_beta = ProjectId::new("beta").expect("pid");
+        let demands = vec![
+            OrderDemand {
+                order_id: "wo-alpha".into(),
+                project_id: p_alpha.clone(),
+                pool_id: Some("pool-a".into()),
+                priority: 2,
+                ready_tasks: 2,
+                active_workers: 1,
+                oldest_waiting_secs: 60,
+            },
+            OrderDemand {
+                order_id: "wo-beta".into(),
+                project_id: p_beta.clone(),
+                pool_id: Some("pool-a".into()),
+                priority: 1,
+                ready_tasks: 2,
+                active_workers: 0,
+                oldest_waiting_secs: 30,
+            },
+        ];
+
+        // 1. Fixed-capacity displacement with 1 already-occupied slot and 1 active writer lease on alpha:
+        //    host_max_workers=2 with host_active_workers=1 leaves exactly 1 free slot (never preempts!).
+        //    project_max_lanes[alpha]=1 with project_active_lanes[alpha]=1 protects alpha's writer lease,
+        //    so even when alpha has higher priority, beta receives the 1 free slot!
+        let mut cfg = AllocatorConfig {
+            host_max_workers: 2,
+            ..Default::default()
+        };
+        cfg.project_max_lanes.insert(p_alpha.clone(), 1);
+        cfg.project_max_lanes.insert(p_beta.clone(), 2);
+        cfg.pool_max_concurrent.insert("pool-a".into(), 2);
+
+        let mut occupied = ActiveUsage {
+            host_active_workers: 1,
+            ..ActiveUsage::default()
+        };
+        occupied.project_active_lanes.insert(p_alpha.clone(), 1);
+        occupied.pool_active_workers.insert("pool-a".into(), 1);
+
+        let deficit = DeficitState::default();
+        let before_deficit = deficit.clone();
+        let lease_protected = preview_capacity_what_if(
+            &demands,
+            &occupied,
+            &cfg,
+            &deficit,
+            &CapacityWhatIfInput {
+                target_order_id: Some("wo-alpha".into()),
+                extra_order: None,
+                boost_priority: Some(9),
+                override_max_workers: None,
+            },
+            &[],
+            &[],
+            false,
+            Vec::new(),
+        );
+        assert!(lease_protected.non_preemptive);
+        assert_eq!(deficit, before_deficit);
+        assert_eq!(lease_protected.baseline_granted_orders, vec!["wo-beta"]);
+        assert_eq!(
+            lease_protected.preview_granted_orders,
+            vec!["wo-beta"],
+            "occupied writer lease on alpha must prevent displacement/over-allocation"
+        );
+
+        // 2. Fixed-capacity displacement when both projects have open lane headroom and only 1 free host slot:
+        //    baseline grants higher-priority wo-alpha; boosting wo-beta displaces wo-alpha at fixed capacity.
+        cfg.project_max_lanes.insert(p_alpha.clone(), 2);
+        let displaced = preview_capacity_what_if(
+            &demands,
+            &occupied,
+            &cfg,
+            &deficit,
+            &CapacityWhatIfInput {
+                target_order_id: Some("wo-beta".into()),
+                extra_order: None,
+                boost_priority: Some(9),
+                override_max_workers: None,
+            },
+            &[],
+            &[],
+            false,
+            Vec::new(),
+        );
+        assert_eq!(displaced.baseline_granted_orders, vec!["wo-alpha"]);
+        assert_eq!(
+            displaced.preview_granted_orders,
+            vec!["wo-beta"],
+            "boosting priority at fixed capacity must displace lower-priority demand for the 1 free slot"
+        );
+        assert_eq!(
+            displaced
+                .preview
+                .grants
+                .iter()
+                .map(|g| g.slots)
+                .sum::<u16>(),
+            1
+        );
+
+        // 3. Exhausted pool / budget cap blocks all launches until expiry clears exhausted_pools.
+        let mut exhausted = occupied.clone();
+        exhausted.exhausted_pools.insert("pool-a".into());
+        let blocked_pool = preview_capacity_what_if(
+            &demands,
+            &exhausted,
+            &cfg,
+            &deficit,
+            &CapacityWhatIfInput {
+                target_order_id: Some("wo-beta".into()),
+                extra_order: None,
+                boost_priority: Some(9),
+                override_max_workers: Some(8),
+            },
+            &[],
+            &[],
+            false,
+            Vec::new(),
+        );
+        assert!(blocked_pool.baseline.grants.is_empty());
+        assert!(blocked_pool.preview.grants.is_empty());
     }
 }

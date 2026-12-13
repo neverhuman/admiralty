@@ -30,6 +30,7 @@ use admiralty_core::{
         HarnessOrderState, HarnessPathOverlap, HarnessPlanProposal, HarnessPoolStatus,
         HarnessProjectEntry, HarnessSummary, HarnessSummaryResponse, HarnessWorktreesResponse,
         OrderDemand, SlotGrant, allocate_slots, evaluate_order_readiness, paths_overlap,
+        select_dispatchable_tasks,
     },
     interfaces::DecimalU64,
 };
@@ -87,6 +88,25 @@ pub struct AdmiralTickReport {
     pub skipped: BTreeMap<String, AllocationSkipReason>,
     pub attention: Vec<HarnessAttentionItem>,
     pub admiral_model_turns: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowOrderReadinessDiff {
+    pub order_id: String,
+    pub admiral_ready_tasks: u16,
+    pub captain_dispatchable_tasks: u16,
+    pub parity: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowReadinessComparison {
+    pub delayed_by_host_guard: bool,
+    pub serialized_orders: Vec<String>,
+    pub per_order: Vec<ShadowOrderReadinessDiff>,
+    pub scheduler_grants: Vec<SlotGrant>,
+    pub what_if_baseline_grants: Vec<SlotGrant>,
+    pub all_orders_match: bool,
+    pub grants_match: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -377,24 +397,20 @@ impl Admiral {
 
     /// Detects cross-Captain owned-path overlaps across active orders targeting the same project.
     pub fn detect_overlaps(&self) -> Result<Vec<HarnessPathOverlap>, AdmiralError> {
-        let orders = self.query_orders(None, 256)?;
-        let active: Vec<&HarnessOrderRecord> = orders
-            .iter()
-            .filter(|o| {
-                matches!(
-                    o.state,
-                    HarnessOrderState::Planning
-                        | HarnessOrderState::PlanReview
-                        | HarnessOrderState::Running
-                        | HarnessOrderState::Integrating
-                        | HarnessOrderState::Delivering
-                )
-            })
-            .collect();
+        let mut active = Vec::new();
+        for state in [
+            HarnessOrderState::Planning,
+            HarnessOrderState::PlanReview,
+            HarnessOrderState::Running,
+            HarnessOrderState::Integrating,
+            HarnessOrderState::Delivering,
+        ] {
+            active.extend(self.query_orders(Some(state), 256)?);
+        }
 
-        let mut plans: Vec<(&HarnessOrderRecord, HarnessPlanProposal)> = Vec::new();
+        let mut plans: Vec<(HarnessOrderRecord, HarnessPlanProposal)> = Vec::new();
         for order in active {
-            if let Some((plan, _)) = self.query_order_plan(order)? {
+            if let Some((plan, _)) = self.query_order_plan(&order)? {
                 plans.push((order, plan));
             }
         }
@@ -466,7 +482,8 @@ impl Admiral {
         overlaps: &[HarnessPathOverlap],
         pools: &[HarnessPoolStatus],
     ) -> Result<Vec<HarnessAttentionItem>, AdmiralError> {
-        let now_str = self.clock.now_utc().to_rfc3339();
+        let now_utc = self.clock.now_utc();
+        let now_str = now_utc.to_rfc3339();
         let mut items = Vec::new();
         let mut seen = BTreeSet::new();
         let mut push_unique = |item: HarnessAttentionItem| {
@@ -491,6 +508,12 @@ impl Admiral {
 
         for pool in pools {
             if let Some(until) = &pool.exhausted_until_utc {
+                let still_exhausted = DateTime::parse_from_rfc3339(until)
+                    .map(|ts| ts.with_timezone(&Utc) > now_utc)
+                    .unwrap_or(true);
+                if !still_exhausted {
+                    continue;
+                }
                 push_unique(HarnessAttentionItem {
                     attention_id: format!("pool-outage:{}", pool.pool_id),
                     kind: HarnessAttentionKind::PoolOutage,
@@ -509,51 +532,37 @@ impl Admiral {
             }
         }
 
-        let orders = self.query_orders(None, 256)?;
-        for order in &orders {
-            match order.state {
-                HarnessOrderState::PlanReview => {
-                    push_unique(HarnessAttentionItem {
-                        attention_id: format!(
-                            "plan-review:{}:{}",
-                            order.order_id,
-                            order.revision.get()
-                        ),
-                        kind: HarnessAttentionKind::PlanReview,
-                        order_id: Some(order.order_id.clone()),
-                        task_id: None,
-                        project_id: order.spec.targets.first().map(|t| t.project_id.clone()),
-                        title: format!("Plan awaiting approval: {}", order.spec.title),
-                        detail: format!(
-                            "Order '{}' is in plan_review; approve or reject to proceed.",
-                            order.order_id
-                        ),
-                        created_utc: order.updated_utc.clone(),
-                        actions: vec!["approve".into(), "reject".into()],
-                    });
-                }
-                HarnessOrderState::Blocked => {
-                    push_unique(HarnessAttentionItem {
-                        attention_id: format!(
-                            "blocked:{}:{}",
-                            order.order_id,
-                            order.revision.get()
-                        ),
-                        kind: HarnessAttentionKind::TaskEscalation,
-                        order_id: Some(order.order_id.clone()),
-                        task_id: None,
-                        project_id: order.spec.targets.first().map(|t| t.project_id.clone()),
-                        title: format!("Order blocked: {}", order.spec.title),
-                        detail: order
-                            .blocked_reason
-                            .clone()
-                            .unwrap_or_else(|| "Order requires operator attention".into()),
-                        created_utc: order.updated_utc.clone(),
-                        actions: vec!["resume".into(), "note".into(), "cancel".into()],
-                    });
-                }
-                _ => {}
-            }
+        for order in self.query_orders(Some(HarnessOrderState::PlanReview), 256)? {
+            push_unique(HarnessAttentionItem {
+                attention_id: format!("plan-review:{}:{}", order.order_id, order.revision.get()),
+                kind: HarnessAttentionKind::PlanReview,
+                order_id: Some(order.order_id.clone()),
+                task_id: None,
+                project_id: order.spec.targets.first().map(|t| t.project_id.clone()),
+                title: format!("Plan awaiting approval: {}", order.spec.title),
+                detail: format!(
+                    "Order '{}' is in plan_review; approve or reject to proceed.",
+                    order.order_id
+                ),
+                created_utc: order.updated_utc.clone(),
+                actions: vec!["approve".into(), "reject".into()],
+            });
+        }
+        for order in self.query_orders(Some(HarnessOrderState::Blocked), 256)? {
+            push_unique(HarnessAttentionItem {
+                attention_id: format!("blocked:{}:{}", order.order_id, order.revision.get()),
+                kind: HarnessAttentionKind::TaskEscalation,
+                order_id: Some(order.order_id.clone()),
+                task_id: None,
+                project_id: order.spec.targets.first().map(|t| t.project_id.clone()),
+                title: format!("Order blocked: {}", order.spec.title),
+                detail: order
+                    .blocked_reason
+                    .clone()
+                    .unwrap_or_else(|| "Order requires operator attention".into()),
+                created_utc: order.updated_utc.clone(),
+                actions: vec!["resume".into(), "note".into(), "cancel".into()],
+            });
         }
 
         for ov in overlaps {
@@ -563,6 +572,10 @@ impl Admiral {
                 ov.order_a,
                 ov.order_b
             );
+            let stable_created = self
+                .query_order(&ov.order_b)?
+                .map(|o| o.updated_utc)
+                .unwrap_or_else(|| now_str.clone());
             push_unique(HarnessAttentionItem {
                 attention_id: aid,
                 kind: HarnessAttentionKind::OverlapWarning,
@@ -580,7 +593,7 @@ impl Admiral {
                     ov.order_b,
                     ov.overlapping_paths.join(", ")
                 ),
-                created_utc: now_str.clone(),
+                created_utc: stable_created,
                 actions: vec!["pause".into(), "resume".into()],
             });
         }
@@ -654,40 +667,32 @@ impl Admiral {
         // Under `OverlapPolicy::Ask`, transition newer overlapping running orders to Blocked once.
         let now_utc = self.clock.now_utc();
         let now_str = now_utc.to_rfc3339();
-        let mut serialized_orders = BTreeSet::new();
+        let serialized_orders = self.compute_serialized_orders(&overlaps);
         for ov in &overlaps {
-            match self.project_overlap_policy(&ov.project_id) {
-                OverlapPolicy::Serialize => {
-                    serialized_orders.insert(ov.order_b.clone());
-                }
-                OverlapPolicy::Ask => {
-                    serialized_orders.insert(ov.order_b.clone());
-                    if let Some(order) = self.query_order(&ov.order_b)?
-                        && order.state == HarnessOrderState::Running
-                    {
-                        let _ = self.store.harness(HarnessCommandEnvelope {
-                            command_id: format!(
-                                "admiral:overlap-ask:{}:{}",
-                                order.order_id,
-                                order.revision.get()
+            if self.project_overlap_policy(&ov.project_id) == OverlapPolicy::Ask
+                && let Some(order) = self.query_order(&ov.order_b)?
+                && order.state == HarnessOrderState::Running
+            {
+                let _ = self.store.harness(HarnessCommandEnvelope {
+                    command_id: format!(
+                        "admiral:overlap-ask:{}:{}",
+                        order.order_id,
+                        order.revision.get()
+                    ),
+                    observed_utc: now_str.clone(),
+                    command: HarnessCommand::TransitionOrder {
+                        order_id: order.order_id.clone(),
+                        expected_revision: order.revision,
+                        expected_captain_epoch: order.captain_epoch,
+                        event: HarnessOrderEvent::Block {
+                            reason: format!(
+                                "cross-captain overlap with '{}' on {}",
+                                ov.order_a,
+                                ov.overlapping_paths.join(", ")
                             ),
-                            observed_utc: now_str.clone(),
-                            command: HarnessCommand::TransitionOrder {
-                                order_id: order.order_id.clone(),
-                                expected_revision: order.revision,
-                                expected_captain_epoch: order.captain_epoch,
-                                event: HarnessOrderEvent::Block {
-                                    reason: format!(
-                                        "cross-captain overlap with '{}' on {}",
-                                        ov.order_a,
-                                        ov.overlapping_paths.join(", ")
-                                    ),
-                                },
-                            },
-                        });
-                    }
-                }
-                OverlapPolicy::Warn => {}
+                        },
+                    },
+                });
             }
         }
 
@@ -704,91 +709,22 @@ impl Admiral {
             });
         }
 
-        let mut active_usage = ActiveUsage {
-            host_active_workers: host_active,
-            ..ActiveUsage::default()
-        };
-        for lane in &active_lanes {
-            if lane.state.holds_writer_lock() {
-                *active_usage
-                    .project_active_lanes
-                    .entry(lane.project_id.clone())
-                    .or_default() += 1;
-            }
-        }
-        for att in &active_attempts {
-            if let Some(pool) = self.pool_for_profile(&att.profile_id) {
-                *active_usage.pool_active_workers.entry(pool).or_default() += 1;
-            }
-        }
-        for pool in &pools {
-            if pool.exhausted_until_utc.is_some() {
-                active_usage.exhausted_pools.insert(pool.pool_id.clone());
-            }
-        }
-
-        let mut allocator_cfg = AllocatorConfig {
-            host_max_workers: self.config.host.max_workers,
-            aging_secs: self.options.aging_secs,
-            project_max_lanes: BTreeMap::new(),
-            pool_max_concurrent: BTreeMap::new(),
-        };
-        for proj in &self.config.projects {
-            allocator_cfg
-                .project_max_lanes
-                .insert(proj.id.clone(), proj.max_active_lanes);
-        }
-        for pool in &self.config.pools {
-            allocator_cfg
-                .pool_max_concurrent
-                .insert(pool.id.clone(), pool.max_concurrent);
-        }
-
-        let orders = self.query_orders(Some(HarnessOrderState::Running), 256)?;
-        let priorities = self
-            .order_priorities
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let mut demands = Vec::new();
-        for order in &orders {
-            if serialized_orders.contains(&order.order_id) {
-                continue;
-            }
-            let Some(primary_target) = order.spec.targets.first() else {
-                continue;
-            };
-            let active_for_order = active_attempts
-                .iter()
-                .filter(|a| a.order_id == order.order_id)
-                .count();
-            let ready_estimate = self.estimate_ready_tasks(order, active_for_order)?;
-            let age_secs = DateTime::parse_from_rfc3339(&order.updated_utc)
-                .map(|ts| {
-                    now_utc
-                        .signed_duration_since(ts.with_timezone(&Utc))
-                        .num_seconds()
-                        .max(0) as u64
-                })
-                .unwrap_or(0);
-            let default_profile = order
-                .spec
-                .requested_worker_profile
-                .as_deref()
-                .or_else(|| self.config.roles.worker.models.first().map(String::as_str));
-            let pool_id = default_profile.and_then(|p| self.pool_for_profile(p));
-
-            demands.push(OrderDemand {
-                order_id: order.order_id.clone(),
-                project_id: primary_target.project_id.clone(),
-                pool_id,
-                priority: priorities.get(&order.order_id).copied().unwrap_or(0),
-                ready_tasks: ready_estimate,
-                active_workers: u16::try_from(active_for_order).unwrap_or(u16::MAX),
-                oldest_waiting_secs: age_secs,
-            });
-        }
+        let (active_usage, allocator_cfg) = self.build_active_usage_and_allocator_cfg(
+            &active_attempts,
+            &active_lanes,
+            &pools,
+            host_active,
+            now_utc,
+        );
+        let running_orders = self.query_orders(Some(HarnessOrderState::Running), 256)?;
+        let snap = self.store.snapshot()?;
+        let demands = self.build_running_demands(
+            &running_orders,
+            &active_attempts,
+            &serialized_orders,
+            &snap,
+            now_utc,
+        )?;
 
         let allocation = {
             let mut deficit = self
@@ -811,7 +747,7 @@ impl Admiral {
     }
 
     /// Evaluates a read-only, non-preemptive capacity what-if preview without mutating
-    /// deficit state or launching any model turns.
+    /// deficit state, blocking orders, or launching any model turns.
     pub fn portfolio_what_if(
         &self,
         input: &crate::portfolio::CapacityWhatIfInput,
@@ -832,92 +768,26 @@ impl Admiral {
         let overlaps = self.detect_overlaps()?;
         let pools = self.build_pool_statuses(&active_attempts)?;
         let attention = self.collect_attention(&host, &overlaps, &pools)?;
-        let all_orders = self.query_orders(None, 256)?;
         let now_utc = self.clock.now_utc();
+        let serialized_orders = self.compute_serialized_orders(&overlaps);
+        let running_orders = self.query_orders(Some(HarnessOrderState::Running), 256)?;
+        let blocked_orders = self.query_orders(Some(HarnessOrderState::Blocked), 256)?;
 
-        let mut active_usage = ActiveUsage {
-            host_active_workers: host_active,
-            ..ActiveUsage::default()
-        };
-        for lane in &active_lanes {
-            if lane.state.holds_writer_lock() {
-                *active_usage
-                    .project_active_lanes
-                    .entry(lane.project_id.clone())
-                    .or_default() += 1;
-            }
-        }
-        for att in &active_attempts {
-            if let Some(pool) = self.pool_for_profile(&att.profile_id) {
-                *active_usage.pool_active_workers.entry(pool).or_default() += 1;
-            }
-        }
-        for pool in &pools {
-            if pool.exhausted_until_utc.is_some() {
-                active_usage.exhausted_pools.insert(pool.pool_id.clone());
-            }
-        }
-
-        let mut allocator_cfg = AllocatorConfig {
-            host_max_workers: self.config.host.max_workers,
-            aging_secs: self.options.aging_secs,
-            project_max_lanes: BTreeMap::new(),
-            pool_max_concurrent: BTreeMap::new(),
-        };
-        for proj in &self.config.projects {
-            allocator_cfg
-                .project_max_lanes
-                .insert(proj.id.clone(), proj.max_active_lanes);
-        }
-        for pool in &self.config.pools {
-            allocator_cfg
-                .pool_max_concurrent
-                .insert(pool.id.clone(), pool.max_concurrent);
-        }
-
-        let priorities = self
-            .order_priorities
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let mut demands = Vec::new();
-        for order in all_orders
-            .iter()
-            .filter(|o| o.state == HarnessOrderState::Running)
-        {
-            let Some(primary_target) = order.spec.targets.first() else {
-                continue;
-            };
-            let active_for_order = active_attempts
-                .iter()
-                .filter(|a| a.order_id == order.order_id)
-                .count();
-            let ready_estimate = self.estimate_ready_tasks(order, active_for_order)?;
-            let age_secs = DateTime::parse_from_rfc3339(&order.updated_utc)
-                .map(|ts| {
-                    now_utc
-                        .signed_duration_since(ts.with_timezone(&Utc))
-                        .num_seconds()
-                        .max(0) as u64
-                })
-                .unwrap_or(0);
-            let default_profile = order
-                .spec
-                .requested_worker_profile
-                .as_deref()
-                .or_else(|| self.config.roles.worker.models.first().map(String::as_str));
-            let pool_id = default_profile.and_then(|p| self.pool_for_profile(p));
-
-            demands.push(OrderDemand {
-                order_id: order.order_id.clone(),
-                project_id: primary_target.project_id.clone(),
-                pool_id,
-                priority: priorities.get(&order.order_id).copied().unwrap_or(0),
-                ready_tasks: ready_estimate,
-                active_workers: u16::try_from(active_for_order).unwrap_or(u16::MAX),
-                oldest_waiting_secs: age_secs,
-            });
-        }
+        let (active_usage, allocator_cfg) = self.build_active_usage_and_allocator_cfg(
+            &active_attempts,
+            &active_lanes,
+            &pools,
+            host_active,
+            now_utc,
+        );
+        let snap = self.store.snapshot()?;
+        let demands = self.build_running_demands(
+            &running_orders,
+            &active_attempts,
+            &serialized_orders,
+            &snap,
+            now_utc,
+        )?;
 
         let base_deficit = self
             .deficit_state
@@ -931,8 +801,116 @@ impl Admiral {
             &base_deficit,
             input,
             &attention,
-            &all_orders,
+            &blocked_orders,
+            !host.healthy,
+            serialized_orders.into_iter().collect(),
         ))
+    }
+
+    /// Runs a strictly read-only shadow comparison verifying parity between
+    /// `Admiral::estimate_ready_tasks`, `CaptainRunner::select_ready_tasks`
+    /// (`select_dispatchable_tasks`), the scheduler grant path, and `portfolio_what_if`
+    /// against one consistent `Store` snapshot.
+    pub fn shadow_compare_readiness(&self) -> Result<ShadowReadinessComparison, AdmiralError> {
+        let active_attempts = match self.store.harness_query(HarnessQuery::ListActiveAttempts)? {
+            HarnessQueryResult::Attempts(list) => list,
+            _ => Vec::new(),
+        };
+        let active_lanes = match self
+            .store
+            .harness_query(HarnessQuery::ListLanes { order_id: None })?
+        {
+            HarnessQueryResult::Lanes(list) => list,
+            _ => Vec::new(),
+        };
+        let host_active = u16::try_from(active_attempts.len()).unwrap_or(u16::MAX);
+        let host = self.host_guard.evaluate(host_active);
+        let overlaps = self.detect_overlaps()?;
+        let pools = self.build_pool_statuses(&active_attempts)?;
+        let attention = self.collect_attention(&host, &overlaps, &pools)?;
+        let now_utc = self.clock.now_utc();
+        let serialized_orders = self.compute_serialized_orders(&overlaps);
+        let running_orders = self.query_orders(Some(HarnessOrderState::Running), 256)?;
+        let blocked_orders = self.query_orders(Some(HarnessOrderState::Blocked), 256)?;
+        let snap = self.store.snapshot()?;
+
+        let mut per_order = Vec::with_capacity(running_orders.len());
+        for order in &running_orders {
+            let admiral_ready_tasks = self.estimate_ready_tasks(order, &snap)?;
+            let captain_dispatchable_tasks = match self.query_order_plan(order)? {
+                Some((plan, _)) => {
+                    let count =
+                        select_dispatchable_tasks(&plan, &snap.projection.tasks, &order.order_id)
+                            .len();
+                    u16::try_from(count).unwrap_or(u16::MAX)
+                }
+                None => 0,
+            };
+            per_order.push(ShadowOrderReadinessDiff {
+                order_id: order.order_id.clone(),
+                admiral_ready_tasks,
+                captain_dispatchable_tasks,
+                parity: admiral_ready_tasks == captain_dispatchable_tasks,
+            });
+        }
+
+        let (active_usage, allocator_cfg) = self.build_active_usage_and_allocator_cfg(
+            &active_attempts,
+            &active_lanes,
+            &pools,
+            host_active,
+            now_utc,
+        );
+        let demands = self.build_running_demands(
+            &running_orders,
+            &active_attempts,
+            &serialized_orders,
+            &snap,
+            now_utc,
+        )?;
+        let base_deficit = self
+            .deficit_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let delayed_by_host_guard = !host.healthy;
+        let serialized_vec: Vec<String> = serialized_orders.into_iter().collect();
+
+        let scheduler_grants = if delayed_by_host_guard {
+            Vec::new()
+        } else {
+            let mut shadow_deficit = base_deficit.clone();
+            allocate_slots(&demands, &active_usage, &allocator_cfg, &mut shadow_deficit).grants
+        };
+        let what_if = crate::portfolio::preview_capacity_what_if(
+            &demands,
+            &active_usage,
+            &allocator_cfg,
+            &base_deficit,
+            &crate::portfolio::CapacityWhatIfInput {
+                target_order_id: None,
+                extra_order: None,
+                boost_priority: None,
+                override_max_workers: None,
+            },
+            &attention,
+            &blocked_orders,
+            delayed_by_host_guard,
+            serialized_vec.clone(),
+        );
+        let what_if_baseline_grants = what_if.baseline.grants;
+        let all_orders_match = per_order.iter().all(|row| row.parity);
+        let grants_match = scheduler_grants == what_if_baseline_grants;
+
+        Ok(ShadowReadinessComparison {
+            delayed_by_host_guard,
+            serialized_orders: serialized_vec,
+            per_order,
+            scheduler_grants,
+            what_if_baseline_grants,
+            all_orders_match,
+            grants_match,
+        })
     }
 
     /// Builds the `/v2/harness/summary` response DTO.
@@ -1532,48 +1510,138 @@ impl Admiral {
             .unwrap_or(OverlapPolicy::Warn)
     }
 
+    fn compute_serialized_orders(&self, overlaps: &[HarnessPathOverlap]) -> BTreeSet<String> {
+        let mut serialized_orders = BTreeSet::new();
+        for ov in overlaps {
+            match self.project_overlap_policy(&ov.project_id) {
+                OverlapPolicy::Serialize | OverlapPolicy::Ask => {
+                    serialized_orders.insert(ov.order_b.clone());
+                }
+                OverlapPolicy::Warn => {}
+            }
+        }
+        serialized_orders
+    }
+
+    fn build_active_usage_and_allocator_cfg(
+        &self,
+        active_attempts: &[admiralty_core::harness::HarnessAttemptRecord],
+        active_lanes: &[admiralty_core::harness::HarnessLaneRecord],
+        pools: &[HarnessPoolStatus],
+        host_active: u16,
+        now_utc: DateTime<Utc>,
+    ) -> (ActiveUsage, AllocatorConfig) {
+        let mut active_usage = ActiveUsage {
+            host_active_workers: host_active,
+            ..ActiveUsage::default()
+        };
+        for lane in active_lanes {
+            if lane.state.holds_writer_lock() {
+                *active_usage
+                    .project_active_lanes
+                    .entry(lane.project_id.clone())
+                    .or_default() += 1;
+            }
+        }
+        for att in active_attempts {
+            if let Some(pool) = self.pool_for_profile(&att.profile_id) {
+                *active_usage.pool_active_workers.entry(pool).or_default() += 1;
+            }
+        }
+        for pool in pools {
+            if let Some(until) = &pool.exhausted_until_utc {
+                let still_exhausted = DateTime::parse_from_rfc3339(until)
+                    .map(|ts| ts.with_timezone(&Utc) > now_utc)
+                    .unwrap_or(true);
+                if still_exhausted {
+                    active_usage.exhausted_pools.insert(pool.pool_id.clone());
+                }
+            }
+        }
+
+        let mut allocator_cfg = AllocatorConfig {
+            host_max_workers: self.config.host.max_workers,
+            aging_secs: self.options.aging_secs,
+            project_max_lanes: BTreeMap::new(),
+            pool_max_concurrent: BTreeMap::new(),
+        };
+        for proj in &self.config.projects {
+            allocator_cfg
+                .project_max_lanes
+                .insert(proj.id.clone(), proj.max_active_lanes);
+        }
+        for pool in &self.config.pools {
+            allocator_cfg
+                .pool_max_concurrent
+                .insert(pool.id.clone(), pool.max_concurrent);
+        }
+        (active_usage, allocator_cfg)
+    }
+
+    fn build_running_demands(
+        &self,
+        running_orders: &[HarnessOrderRecord],
+        active_attempts: &[admiralty_core::harness::HarnessAttemptRecord],
+        serialized_orders: &BTreeSet<String>,
+        snap: &admiralty_store::Snapshot,
+        now_utc: DateTime<Utc>,
+    ) -> Result<Vec<OrderDemand>, AdmiralError> {
+        let priorities = self
+            .order_priorities
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut demands = Vec::new();
+        for order in running_orders {
+            if serialized_orders.contains(&order.order_id) {
+                continue;
+            }
+            let Some(primary_target) = order.spec.targets.first() else {
+                continue;
+            };
+            let active_for_order = active_attempts
+                .iter()
+                .filter(|a| a.order_id == order.order_id)
+                .count();
+            let ready_estimate = self.estimate_ready_tasks(order, snap)?;
+            let age_secs = DateTime::parse_from_rfc3339(&order.updated_utc)
+                .map(|ts| {
+                    now_utc
+                        .signed_duration_since(ts.with_timezone(&Utc))
+                        .num_seconds()
+                        .max(0) as u64
+                })
+                .unwrap_or(0);
+            let default_profile = order
+                .spec
+                .requested_worker_profile
+                .as_deref()
+                .or_else(|| self.config.roles.worker.models.first().map(String::as_str));
+            let pool_id = default_profile.and_then(|p| self.pool_for_profile(p));
+
+            demands.push(OrderDemand {
+                order_id: order.order_id.clone(),
+                project_id: primary_target.project_id.clone(),
+                pool_id,
+                priority: priorities.get(&order.order_id).copied().unwrap_or(0),
+                ready_tasks: ready_estimate,
+                active_workers: u16::try_from(active_for_order).unwrap_or(u16::MAX),
+                oldest_waiting_secs: age_secs,
+            });
+        }
+        Ok(demands)
+    }
+
     fn estimate_ready_tasks(
         &self,
         order: &HarnessOrderRecord,
-        active_for_order: usize,
+        snap: &admiralty_store::Snapshot,
     ) -> Result<u16, AdmiralError> {
-        let Some((plan, _)) = self.query_order_plan(order)? else {
-            return Ok(u16::from(active_for_order == 0));
-        };
-        let snap = self.store.snapshot()?;
-        let report = evaluate_order_readiness(&order.order_id, Some(&plan), &snap.projection.tasks);
-        // If tasks haven't been submitted to the store yet (e.g., unit tests inserting plan only),
-        // fall back cleanly to accepted verdicts so readiness never collapses to 0 prematurely.
-        let any_in_projection = plan.tasks.iter().any(|t| {
-            t.task_id_for_order(&order.order_id)
-                .ok()
-                .is_some_and(|tid| snap.projection.tasks.contains_key(&tid))
-        });
-        if any_in_projection {
-            return Ok(report.dispatchable_u16());
-        }
-        let verdicts = match self.store.harness_query(HarnessQuery::ListVerdicts {
-            order_id: Some(order.order_id.clone()),
-        })? {
-            HarnessQueryResult::Verdicts(list) => list,
-            _ => Vec::new(),
-        };
-        let accepted: BTreeSet<String> = verdicts
-            .into_iter()
-            .filter(|v| v.accepted)
-            .map(|v| v.task_id.as_str().to_owned())
-            .collect();
-        let remaining = plan
-            .tasks
-            .iter()
-            .filter(|t| {
-                t.task_id_for_order(&order.order_id)
-                    .map(|tid| !accepted.contains(tid.as_str()))
-                    .unwrap_or(true)
-            })
-            .count();
-        let ready = remaining.saturating_sub(active_for_order);
-        Ok(u16::try_from(ready).unwrap_or(u16::MAX))
+        let plan = self.query_order_plan(order)?.map(|(plan, _)| plan);
+        let report =
+            evaluate_order_readiness(&order.order_id, plan.as_ref(), &snap.projection.tasks);
+        Ok(report.dispatchable_u16())
     }
 
     fn project_row_to_entry(

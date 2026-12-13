@@ -959,8 +959,22 @@ pub fn project_harness(
 }
 
 /// Deterministic SHA-256 digest of a `HarnessAttentionItem` for "approve only what you heard".
+///
+/// Hashes immutable identity and actionable state while excluding volatile presentation
+/// timestamps (`created_utc`) so unchanged overlap/host-guard attention digests do not
+/// spuriously expire across clock ticks.
 pub fn attention_item_digest(item: &HarnessAttentionItem) -> String {
-    content_digest(item).unwrap_or_else(|_| format!("sha256:{}", item.attention_id))
+    content_digest(&json!({
+        "attention_id": item.attention_id,
+        "kind": item.kind,
+        "order_id": item.order_id,
+        "task_id": item.task_id,
+        "project_id": item.project_id,
+        "title": item.title,
+        "detail": item.detail,
+        "actions": item.actions,
+    }))
+    .unwrap_or_else(|_| format!("sha256:{}", item.attention_id))
 }
 
 /// Deterministic SHA-256 digest of a `HarnessOrderRecord` for CAS / "approve only what you heard".
@@ -1232,5 +1246,36 @@ mod tests {
         let map2: BTreeMap<String, FeedLeaf> =
             leaves2.into_iter().map(|l| (l.map_key(), l)).collect();
         assert!(diff_leaves(&map1, &map2).is_empty());
+    }
+
+    #[test]
+    fn attention_item_digest_ignores_clock_ticks_and_detects_state_changes() {
+        let base = HarnessAttentionItem {
+            attention_id: "overlap:alpha:wo-1:wo-2".into(),
+            kind: HarnessAttentionKind::OverlapWarning,
+            order_id: Some("wo-2".into()),
+            task_id: None,
+            project_id: Some(crate::ProjectId::new("alpha").expect("pid")),
+            title: "Cross-Captain path overlap on 'alpha' (serialize)".into(),
+            detail: "Orders 'wo-1' and 'wo-2' overlap on src/shared.rs".into(),
+            created_utc: "2026-12-13T01:00:00Z".into(),
+            actions: vec!["pause".into(), "resume".into()],
+        };
+        let mut later_tick = base.clone();
+        later_tick.created_utc = "2026-12-13T01:05:00Z".into();
+        assert_eq!(
+            attention_item_digest(&base),
+            attention_item_digest(&later_tick),
+            "unchanged overlap attention must retain the same digest across clock ticks"
+        );
+
+        let mut changed_paths = base.clone();
+        changed_paths.detail =
+            "Orders 'wo-1' and 'wo-2' overlap on src/shared.rs, src/other.rs".into();
+        assert_ne!(
+            attention_item_digest(&base),
+            attention_item_digest(&changed_paths),
+            "genuine state change must invalidate attention digest"
+        );
     }
 }

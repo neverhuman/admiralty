@@ -61,7 +61,9 @@ fn now_rfc3339() -> String {
 
 #[derive(Clone)]
 struct HubState {
+    generation: String,
     seq: u64,
+    notify_rev: u64,
     observed_at: String,
     entities: Vec<FeedEntity>,
     leaves: BTreeMap<String, FeedLeaf>,
@@ -71,7 +73,9 @@ struct HubState {
 impl HubState {
     fn new() -> Self {
         Self {
+            generation: fresh_generation(),
             seq: 0,
+            notify_rev: 0,
             observed_at: now_rfc3339(),
             entities: Vec::new(),
             leaves: BTreeMap::new(),
@@ -80,8 +84,23 @@ impl HubState {
     }
 }
 
+#[derive(Clone, Debug)]
+enum StreamStep {
+    GenerationChanged {
+        generation: String,
+        seq: u64,
+    },
+    Evicted {
+        generation: String,
+        seq: u64,
+    },
+    Deltas {
+        generation: String,
+        deltas: Vec<(u64, FeedDelta)>,
+    },
+}
+
 pub(crate) struct HubFeed {
-    generation: String,
     state: Mutex<HubState>,
     seq_tx: watch::Sender<u64>,
     initialized: watch::Sender<bool>,
@@ -93,7 +112,6 @@ impl HubFeed {
         let (seq_tx, _) = watch::channel(0_u64);
         let (initialized, _) = watch::channel(false);
         Arc::new(Self {
-            generation: fresh_generation(),
             state: Mutex::new(HubState::new()),
             seq_tx,
             initialized,
@@ -101,8 +119,10 @@ impl HubFeed {
         })
     }
 
-    pub(crate) fn generation(&self) -> &str {
-        &self.generation
+    #[cfg(test)]
+    fn generation(&self) -> String {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation.clone()
     }
 
     async fn ensure_started(
@@ -156,7 +176,7 @@ impl HubFeed {
         FeedSnapshot {
             schema: HUB_FEED_SCHEMA.to_owned(),
             source: HUB_FEED_SOURCE.to_owned(),
-            generation: self.generation.clone(),
+            generation: guard.generation.clone(),
             seq: guard.seq.to_string(),
             observed_at: guard.observed_at.clone(),
             entities: guard.entities.clone(),
@@ -164,25 +184,49 @@ impl HubFeed {
         }
     }
 
-    fn current_seq_and_time(&self) -> (u64, String) {
+    fn current_gen_seq_and_time(&self) -> (String, u64, String) {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.seq, guard.observed_at.clone())
+        (
+            guard.generation.clone(),
+            guard.seq,
+            guard.observed_at.clone(),
+        )
     }
 
-    /// Returns either deltas strictly after `after_seq`, or `None` if `after_seq`
-    /// is outside the ring buffer window and requires a `resnapshot`.
-    fn deltas_since(&self, after_seq: u64) -> Option<Vec<(u64, FeedDelta)>> {
+    /// Evaluates a cursor `(client_gen, after_seq)` atomically against the current
+    /// generation and bounded delta ring.
+    fn stream_step(&self, client_gen: &str, after_seq: u64) -> StreamStep {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if client_gen != guard.generation {
+            return StreamStep::GenerationChanged {
+                generation: guard.generation.clone(),
+                seq: guard.seq,
+            };
+        }
         if after_seq == guard.seq {
-            return Some(Vec::new());
+            return StreamStep::Deltas {
+                generation: guard.generation.clone(),
+                deltas: Vec::new(),
+            };
         }
         if after_seq > guard.seq {
-            return None;
+            return StreamStep::Evicted {
+                generation: guard.generation.clone(),
+                seq: guard.seq,
+            };
         }
-        let oldest = guard.ring.front().map(|(s, _)| *s)?;
+        let Some(oldest) = guard.ring.front().map(|(s, _)| *s) else {
+            return StreamStep::Evicted {
+                generation: guard.generation.clone(),
+                seq: guard.seq,
+            };
+        };
         // If the client's last seen seq is older than `oldest - 1`, deltas were evicted.
         if after_seq + 1 < oldest {
-            return None;
+            return StreamStep::Evicted {
+                generation: guard.generation.clone(),
+                seq: guard.seq,
+            };
         }
         let missed = guard
             .ring
@@ -190,7 +234,10 @@ impl HubFeed {
             .filter(|(s, _)| *s > after_seq)
             .cloned()
             .collect();
-        Some(missed)
+        StreamStep::Deltas {
+            generation: guard.generation.clone(),
+            deltas: missed,
+        }
     }
 
     fn apply_projection(
@@ -224,21 +271,22 @@ impl HubFeed {
 
         if is_initial {
             // Initial cut establishes baseline seq = 0 without filling the delta ring.
-            let _ = self.seq_tx.send(0);
+            guard.notify_rev = guard.notify_rev.saturating_add(1);
+            let rev = guard.notify_rev;
+            let _ = self.seq_tx.send(rev);
             return;
         }
 
-        if ops.is_empty() {
-            // Entities changed with identical leaves: emit an empty-ops delta or refresh meta.
-            guard.seq = guard.seq.saturating_add(1);
-            let seq = guard.seq;
-            let delta = FeedDelta {
-                seq: seq.to_string(),
-                observed_at,
-                ops: Vec::new(),
-            };
-            push_ring(&mut guard.ring, seq, delta);
-            let _ = self.seq_tx.send(seq);
+        if entities_changed {
+            // Entity registry metadata (id/name/say/aliases/refs) is carried only on
+            // `/hub/v1/snapshot`. Rotate generation and clear the old ring so both live
+            // subscribers and reconnecting clients with an older cursor receive `resnapshot`.
+            guard.generation = fresh_generation();
+            guard.seq = 0;
+            guard.ring.clear();
+            guard.notify_rev = guard.notify_rev.saturating_add(1);
+            let rev = guard.notify_rev;
+            let _ = self.seq_tx.send(rev);
             return;
         }
 
@@ -252,8 +300,9 @@ impl HubFeed {
             };
             push_ring(&mut guard.ring, seq, delta);
         }
-        let latest = guard.seq;
-        let _ = self.seq_tx.send(latest);
+        guard.notify_rev = guard.notify_rev.saturating_add(1);
+        let rev = guard.notify_rev;
+        let _ = self.seq_tx.send(rev);
     }
 }
 
@@ -350,27 +399,14 @@ fn build_projection(
             ));
         }
     } else {
-        let task_count = store
+        let snap_tasks = store
             .snapshot()
-            .map(|s| s.projection.tasks.len())
-            .unwrap_or(0);
-        obs_leaves.push(FeedLeaf::known(
-            None,
-            "admiralty/_meta",
-            Vec::new(),
-            FeedKind::State,
-            json!({
-                "generated_utc": observed_at,
-                "stale": false,
-                "harness_enabled": harness.is_some(),
-                "store_tasks": task_count,
-            }),
-            FeedLevel::Info,
+            .map(|snap| snap.projection.tasks.len())
+            .map_err(|e| e.to_string());
+        obs_leaves.push(non_observer_meta_leaf(
+            snap_tasks.as_ref().copied().map_err(String::as_str),
+            harness.is_some(),
             observed_at,
-            Some(60_000),
-            Some("Admiralty hub feed active".into()),
-            None,
-            Vec::new(),
         ));
     }
 
@@ -417,6 +453,43 @@ fn build_projection(
     let mut leaves = obs_leaves;
     leaves.extend(harness_leaves);
     (entities, leaves)
+}
+
+fn non_observer_meta_leaf(
+    store_tasks: Result<usize, &str>,
+    harness_enabled: bool,
+    observed_at: &str,
+) -> FeedLeaf {
+    match store_tasks {
+        Ok(task_count) => FeedLeaf::known(
+            None,
+            "admiralty/_meta",
+            Vec::new(),
+            FeedKind::State,
+            json!({
+                "generated_utc": observed_at,
+                "stale": false,
+                "harness_enabled": harness_enabled,
+                "store_tasks": task_count,
+            }),
+            FeedLevel::Info,
+            observed_at,
+            Some(60_000),
+            Some("Admiralty hub feed active".into()),
+            None,
+            Vec::new(),
+        ),
+        Err(_) => FeedLeaf::unknown_fact(
+            None,
+            "admiralty/_meta",
+            FeedKind::State,
+            FeedLevel::Warn,
+            observed_at,
+            Some(60_000),
+            Some("Admiralty store snapshot unavailable".into()),
+            None,
+        ),
+    }
 }
 
 fn read_bounded_json(path: &std::path::Path, max_bytes: u64) -> Result<Value, String> {
@@ -504,38 +577,61 @@ pub(crate) async fn events(
     });
 
     let feed = Arc::clone(&state.hub_feed);
-    let generation = feed.generation().to_owned();
+    // Subscribe BEFORE sampling the initial generation/cursor so any projection
+    // committed concurrently cannot be missed by the live stream loop.
+    let mut seq_rx = feed.seq_tx.subscribe();
+    let _ = seq_rx.borrow_and_update();
+    let (mut generation, mut last_sent_seq, _) = feed.current_gen_seq_and_time();
     let mut backlog: VecDeque<Event> = VecDeque::new();
-    let mut last_sent_seq = feed.current_seq_and_time().0;
 
     if let Some(raw) = cursor_raw.as_deref() {
         match parse_cursor(raw) {
-            Some((client_gen, client_seq)) if client_gen == generation => {
-                match feed.deltas_since(client_seq) {
-                    Some(missed) => {
-                        for (seq, delta) in missed {
-                            if let Ok(data) = serde_json::to_string(&delta) {
-                                backlog.push_back(
-                                    Event::default()
-                                        .id(format!("{generation}:{seq}"))
-                                        .event("delta")
-                                        .data(data),
-                                );
-                                last_sent_seq = seq;
-                            }
+            Some((client_gen, client_seq)) => match feed.stream_step(client_gen, client_seq) {
+                StreamStep::Deltas {
+                    generation: cur_gen,
+                    deltas,
+                } => {
+                    generation = cur_gen;
+                    for (seq, delta) in deltas {
+                        if let Ok(data) = serde_json::to_string(&delta) {
+                            backlog.push_back(
+                                Event::default()
+                                    .id(format!("{generation}:{seq}"))
+                                    .event("delta")
+                                    .data(data),
+                            );
+                            last_sent_seq = seq;
                         }
                     }
-                    None => {
-                        backlog.push_back(
-                            Event::default()
-                                .id(format!("{generation}:{last_sent_seq}"))
-                                .event("resnapshot")
-                                .data(json!({"reason": "cursor_evicted_or_ahead"}).to_string()),
-                        );
-                    }
                 }
-            }
-            _ => {
+                StreamStep::Evicted {
+                    generation: cur_gen,
+                    seq: cur_seq,
+                } => {
+                    generation = cur_gen;
+                    last_sent_seq = cur_seq;
+                    backlog.push_back(
+                        Event::default()
+                            .id(format!("{generation}:{last_sent_seq}"))
+                            .event("resnapshot")
+                            .data(json!({"reason": "cursor_evicted_or_ahead"}).to_string()),
+                    );
+                }
+                StreamStep::GenerationChanged {
+                    generation: cur_gen,
+                    seq: cur_seq,
+                } => {
+                    generation = cur_gen;
+                    last_sent_seq = cur_seq;
+                    backlog.push_back(
+                        Event::default()
+                            .id(format!("{generation}:{last_sent_seq}"))
+                            .event("resnapshot")
+                            .data(json!({"reason": "generation_mismatch"}).to_string()),
+                    );
+                }
+            },
+            None => {
                 backlog.push_back(
                     Event::default()
                         .id(format!("{generation}:{last_sent_seq}"))
@@ -559,7 +655,6 @@ pub(crate) async fn events(
         }
     }
 
-    let seq_rx = feed.seq_tx.subscribe();
     let shutdown = state.shutdown.clone();
 
     let stream = futures_util::stream::unfold(
@@ -572,7 +667,15 @@ pub(crate) async fn events(
             shutdown,
             permit,
         ),
-        |(feed, generation, mut backlog, mut last_sent_seq, mut seq_rx, mut shutdown, permit)| async move {
+        |(
+            feed,
+            mut generation,
+            mut backlog,
+            mut last_sent_seq,
+            mut seq_rx,
+            mut shutdown,
+            permit,
+        )| async move {
             if let Some(ev) = backlog.pop_front() {
                 return Some((
                     Ok::<Event, Infallible>(ev),
@@ -597,9 +700,13 @@ pub(crate) async fn events(
                     if changed.is_err() {
                         return None;
                     }
-                    match feed.deltas_since(last_sent_seq) {
-                        Some(missed) if !missed.is_empty() => {
-                            for (seq, delta) in missed {
+                    match feed.stream_step(&generation, last_sent_seq) {
+                        StreamStep::Deltas {
+                            generation: cur_gen,
+                            deltas,
+                        } if !deltas.is_empty() => {
+                            generation = cur_gen;
+                            for (seq, delta) in deltas {
                                 if let Ok(data) = serde_json::to_string(&delta) {
                                     backlog.push_back(
                                         Event::default()
@@ -611,8 +718,25 @@ pub(crate) async fn events(
                                 }
                             }
                         }
-                        None => {
-                            last_sent_seq = feed.current_seq_and_time().0;
+                        StreamStep::GenerationChanged {
+                            generation: cur_gen,
+                            seq: cur_seq,
+                        } => {
+                            generation = cur_gen;
+                            last_sent_seq = cur_seq;
+                            backlog.push_back(
+                                Event::default()
+                                    .id(format!("{generation}:{last_sent_seq}"))
+                                    .event("resnapshot")
+                                    .data(json!({"reason": "entities_changed"}).to_string()),
+                            );
+                        }
+                        StreamStep::Evicted {
+                            generation: cur_gen,
+                            seq: cur_seq,
+                        } => {
+                            generation = cur_gen;
+                            last_sent_seq = cur_seq;
                             backlog.push_back(
                                 Event::default()
                                     .id(format!("{generation}:{last_sent_seq}"))
@@ -620,7 +744,7 @@ pub(crate) async fn events(
                                     .data(json!({"reason": "stream_lagged"}).to_string()),
                             );
                         }
-                        _ => {}
+                        StreamStep::Deltas { .. } => {}
                     }
                     let ev = backlog.pop_front().unwrap_or_else(|| {
                         let beat = FeedBeat {
@@ -638,16 +762,65 @@ pub(crate) async fn events(
                     ))
                 }
                 _ = tokio::time::sleep(HUB_BEAT_INTERVAL) => {
-                    let (cur_seq, _) = feed.current_seq_and_time();
-                    last_sent_seq = last_sent_seq.max(cur_seq);
-                    let beat = FeedBeat {
-                        seq: last_sent_seq.to_string(),
-                        observed_at: now_rfc3339(),
-                    };
-                    let ev = Event::default()
-                        .id(format!("{generation}:{last_sent_seq}"))
-                        .event("beat")
-                        .data(serde_json::to_string(&beat).unwrap_or_else(|_| "{}".into()));
+                    // Never advance `last_sent_seq` past undelivered deltas on heartbeat:
+                    // inspect `stream_step` and enqueue missed deltas / resnapshot first,
+                    // emitting `beat` only at the actually delivered cursor.
+                    match feed.stream_step(&generation, last_sent_seq) {
+                        StreamStep::Deltas {
+                            generation: cur_gen,
+                            deltas,
+                        } if !deltas.is_empty() => {
+                            generation = cur_gen;
+                            for (seq, delta) in deltas {
+                                if let Ok(data) = serde_json::to_string(&delta) {
+                                    backlog.push_back(
+                                        Event::default()
+                                            .id(format!("{generation}:{seq}"))
+                                            .event("delta")
+                                            .data(data),
+                                    );
+                                    last_sent_seq = seq;
+                                }
+                            }
+                        }
+                        StreamStep::GenerationChanged {
+                            generation: cur_gen,
+                            seq: cur_seq,
+                        } => {
+                            generation = cur_gen;
+                            last_sent_seq = cur_seq;
+                            backlog.push_back(
+                                Event::default()
+                                    .id(format!("{generation}:{last_sent_seq}"))
+                                    .event("resnapshot")
+                                    .data(json!({"reason": "entities_changed"}).to_string()),
+                            );
+                        }
+                        StreamStep::Evicted {
+                            generation: cur_gen,
+                            seq: cur_seq,
+                        } => {
+                            generation = cur_gen;
+                            last_sent_seq = cur_seq;
+                            backlog.push_back(
+                                Event::default()
+                                    .id(format!("{generation}:{last_sent_seq}"))
+                                    .event("resnapshot")
+                                    .data(json!({"reason": "stream_lagged"}).to_string()),
+                            );
+                        }
+                        StreamStep::Deltas { .. } => {}
+                    }
+                    let ev = backlog.pop_front().unwrap_or_else(|| {
+                        let beat = FeedBeat {
+                            seq: last_sent_seq.to_string(),
+                            observed_at: now_rfc3339(),
+                        };
+                        Event::default()
+                            .id(format!("{generation}:{last_sent_seq}"))
+                            .event("beat")
+                            .data(serde_json::to_string(&beat).unwrap_or_else(|_| "{}".into()))
+                    });
                     Some((
                         Ok::<Event, Infallible>(ev),
                         (feed, generation, backlog, last_sent_seq, seq_rx, shutdown, permit),
@@ -669,4 +842,137 @@ pub(crate) async fn events(
         header::HeaderValue::from_static("no-store"),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entity(id: &str, say: &str, alias: &str) -> FeedEntity {
+        FeedEntity {
+            kind: "project".into(),
+            id: id.into(),
+            name: id.into(),
+            say: Some(say.into()),
+            aliases: vec![alias.into()],
+            refs: BTreeMap::from([("forge".into(), format!("neverhuman/{id}"))]),
+        }
+    }
+
+    fn sample_leaf(entity: &str, value: Value) -> FeedLeaf {
+        FeedLeaf::known(
+            Some(format!("project:{entity}")),
+            "work/progress",
+            Vec::new(),
+            FeedKind::State,
+            value,
+            FeedLevel::Info,
+            "2026-12-13T04:00:00Z",
+            Some(60_000),
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn entity_metadata_change_rotates_generation_and_forces_resnapshot() {
+        let feed = HubFeed::new();
+        let initial_gen = feed.generation();
+        feed.apply_projection(
+            vec![sample_entity("alpha", "alpha", "a1")],
+            vec![sample_leaf("alpha", json!({"done": 1}))],
+            "2026-12-13T04:00:00Z".into(),
+        );
+        assert_eq!(feed.generation(), initial_gen);
+
+        // Leaf-only change emits a normal delta on the same generation.
+        feed.apply_projection(
+            vec![sample_entity("alpha", "alpha", "a1")],
+            vec![sample_leaf("alpha", json!({"done": 2}))],
+            "2026-12-13T04:00:05Z".into(),
+        );
+        assert_eq!(feed.generation(), initial_gen);
+        match feed.stream_step(&initial_gen, 0) {
+            StreamStep::Deltas { deltas, .. } => assert_eq!(deltas.len(), 1),
+            other => panic!("expected leaf delta, got {other:?}"),
+        }
+
+        // Entity-only rename/alias change with identical leaves MUST rotate generation
+        // so both live streams and reconnecting older cursors receive `resnapshot`.
+        feed.apply_projection(
+            vec![sample_entity("alpha", "alpha prime", "a2")],
+            vec![sample_leaf("alpha", json!({"done": 2}))],
+            "2026-12-13T04:00:10Z".into(),
+        );
+        let new_gen = feed.generation();
+        assert_ne!(new_gen, initial_gen);
+        assert!(matches!(
+            feed.stream_step(&initial_gen, 1),
+            StreamStep::GenerationChanged { .. }
+        ));
+        assert!(matches!(
+            feed.stream_step(&initial_gen, 0),
+            StreamStep::GenerationChanged { .. }
+        ));
+        let snap = feed.current_snapshot();
+        assert_eq!(snap.generation, new_gen);
+        assert_eq!(snap.entities[0].say.as_deref(), Some("alpha prime"));
+    }
+
+    #[test]
+    fn non_observer_failed_store_read_reports_unknown_meta_instead_of_zero() {
+        let meta = non_observer_meta_leaf(Err("store closed"), false, "2026-12-13T04:00:00Z");
+        assert!(meta.unknown, "failed store read must preserve unknown=true");
+        assert!(
+            meta.value.is_null(),
+            "failed store read must emit null value"
+        );
+        assert_eq!(meta.level, FeedLevel::Warn);
+        meta.validate().expect("unknown meta leaf valid");
+
+        let ok_meta = non_observer_meta_leaf(Ok(3), true, "2026-12-13T04:00:00Z");
+        assert!(!ok_meta.unknown);
+        assert_eq!(ok_meta.value["store_tasks"], 3);
+        assert_eq!(ok_meta.value["stale"], false);
+        ok_meta.validate().expect("known meta leaf valid");
+    }
+
+    #[test]
+    fn subscribe_before_sample_captures_concurrent_same_generation_leaf_delta() {
+        let feed = HubFeed::new();
+        feed.apply_projection(
+            vec![sample_entity("alpha", "alpha", "a1")],
+            vec![sample_leaf("alpha", json!({"done": 1}))],
+            "2026-12-13T04:00:00Z".into(),
+        );
+
+        // Subscribe BEFORE sampling the baseline cursor.
+        let mut seq_rx = feed.seq_tx.subscribe();
+        let _ = seq_rx.borrow_and_update();
+        let (sampled_gen, sampled_seq, _) = feed.current_gen_seq_and_time();
+        assert_eq!(sampled_seq, 0);
+
+        // Same-generation leaf delta lands immediately after sampling.
+        feed.apply_projection(
+            vec![sample_entity("alpha", "alpha", "a1")],
+            vec![sample_leaf("alpha", json!({"done": 2}))],
+            "2026-12-13T04:00:01Z".into(),
+        );
+
+        // The pre-subscribed receiver MUST see the change, and stream_step from the
+        // delivered cursor must return the exact missed delta (never skipped by heartbeat).
+        assert!(
+            seq_rx.has_changed().expect("watch open"),
+            "subscribe-before-sample must observe concurrent leaf delta"
+        );
+        match feed.stream_step(&sampled_gen, sampled_seq) {
+            StreamStep::Deltas { generation, deltas } => {
+                assert_eq!(generation, sampled_gen);
+                assert_eq!(deltas.len(), 1);
+                assert_eq!(deltas[0].0, 1);
+            }
+            other => panic!("expected missed same-generation delta, got {other:?}"),
+        }
+    }
 }
