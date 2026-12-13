@@ -547,6 +547,7 @@ fn gate1_five_task_diamond_e2e_with_repair_escalation_quota_scope_restart_and_ze
         let proj_ctx = CaptainProjectContext {
             project_id: proj.clone(),
             repo_path: repo.clone(),
+            forge: admiralty_harness::ProjectForge::Github,
             repository_slug: "neverhuman/admiralty".into(),
             remote_name: "origin".into(),
             base_ref: "main".into(),

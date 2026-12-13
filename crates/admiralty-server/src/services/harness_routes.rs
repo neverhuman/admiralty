@@ -6,14 +6,18 @@
 //! revealing configuration state or altering legacy `/v1/*` / `/v2/fleet` behavior.
 
 use admiralty_core::{
-    ProjectId, TaskId,
+    ProjectId, RootId, TaskId,
     harness::{
-        HARNESS_SCHEMA_VERSION, HarnessAgentEvent, HarnessCommandReceiptResponse,
-        HarnessCreateOrderRequest, HarnessHandoffStatus, HarnessOrderCommandRequest,
-        HarnessOrderEvent, HarnessOrderState, HarnessOrdersListResponse, HarnessPlanResponse,
-        HarnessProjectsResponse, HarnessRegisterProjectRequest, HarnessRunEventsResponse,
-        HarnessSseEventPayload, HarnessTaskRetryRequest, HarnessWorkerHandoff,
+        CommandOrigin, HARNESS_SCHEMA_VERSION, HarnessAgentEvent, HarnessApprovalMode,
+        HarnessCommandReceiptResponse, HarnessCreateOrderFromTextRequest,
+        HarnessCreateOrderRequest, HarnessDeliverMode, HarnessHandoffStatus, HarnessLaneState,
+        HarnessOrderBudget, HarnessOrderCommandRequest, HarnessOrderEvent, HarnessOrderRecord,
+        HarnessOrderSpec, HarnessOrderState, HarnessOrderTarget, HarnessOrdersListResponse,
+        HarnessOutcomeSpec, HarnessPlanResponse, HarnessProjectsResponse,
+        HarnessRegisterProjectRequest, HarnessRunEventsResponse, HarnessSseEventPayload,
+        HarnessTaskRetryRequest, HarnessWorkerHandoff,
     },
+    hub_feed::{attention_item_digest, order_digest},
     interfaces::DecimalU64,
 };
 use admiralty_harness::{Admiral, AdmiralError, Executor, WorkerTokenScope};
@@ -82,6 +86,9 @@ pub fn router(state: Option<HarnessRouteState>) -> Router {
         .route("/projects", get(list_projects).post(register_project))
         .route("/projects/{id}/worktrees", get(project_worktrees))
         .route("/orders", get(list_orders).post(create_order))
+        .route("/orders/from-text", post(create_order_from_text))
+        .route("/portfolio/what-if", post(portfolio_what_if))
+        .route("/commands/{command_id}", get(command_lookup))
         .route("/orders/{id}", get(order_detail))
         .route("/orders/{id}/plans/{rev}", get(order_plan))
         .route("/orders/{id}/plan", post(plan_order))
@@ -387,6 +394,65 @@ async fn list_orders(
     Ok(ok_no_store(resp))
 }
 
+fn check_subject_digest(
+    admiral: &Admiral,
+    order: &HarnessOrderRecord,
+    origin: Option<&CommandOrigin>,
+) -> Result<(), StoreError> {
+    let Some(expected) = origin
+        .and_then(|o| o.subject_digest.as_deref())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let current = order_digest(order);
+    if current == expected {
+        return Ok(());
+    }
+    if let Ok(summary) = admiral.summary()
+        && summary.attention.iter().any(|item| {
+            item.order_id.as_deref() == Some(order.order_id.as_str())
+                && attention_item_digest(item) == expected
+        })
+    {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "stale subject_digest for order {}: expected {expected}, current {current}",
+        order.order_id
+    )))
+}
+
+fn record_command_origin(
+    admiral: &Admiral,
+    command_id: &str,
+    order_id: &str,
+    action: &str,
+    origin: Option<&CommandOrigin>,
+    now_utc: &str,
+) {
+    let Some(origin) = origin else {
+        return;
+    };
+    let payload_json = serde_json::json!({
+        "action": action,
+        "command_id": command_id,
+        "origin": origin,
+    })
+    .to_string();
+    let _ = admiral.store().harness(HarnessCommandEnvelope {
+        command_id: format!("origin:{command_id}"),
+        observed_utc: now_utc.to_owned(),
+        command: HarnessCommand::RecordDecision {
+            decision_id: format!("origin-{command_id}"),
+            order_id: order_id.to_owned(),
+            task_id: None,
+            decision_kind: "command_origin".into(),
+            payload_json,
+        },
+    });
+}
+
 async fn create_order(
     State(state): State<HarnessRouteState>,
     Json(body): Json<HarnessCreateOrderRequest>,
@@ -394,16 +460,202 @@ async fn create_order(
     let admiral = Arc::clone(&state.admiral);
     let receipt = tokio::task::spawn_blocking(move || {
         let now = admiral.clock().now_utc().to_rfc3339();
-        admiral.store().harness(HarnessCommandEnvelope {
+        let order_id = body.spec.order_id.clone();
+        let cmd_id = body.command_id.clone();
+        let origin = body.origin.clone();
+        let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
-            observed_utc: now,
+            observed_utc: now.clone(),
             command: HarnessCommand::CreateOrder { spec: body.spec },
-        })
+        })?;
+        if !receipt.duplicate {
+            record_command_origin(
+                &admiral,
+                &cmd_id,
+                &order_id,
+                "create_order",
+                origin.as_ref(),
+                &now,
+            );
+        }
+        Ok::<_, StoreError>(receipt)
     })
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "create order failed"))?
     .map_err(map_store_error)?;
     Ok(ok_no_store(receipt_response(receipt, Some("draft".into()))))
+}
+
+/// Convenience intake for Jarvis / voice / CLI callers: derives a valid
+/// `HarnessOrderSpec` from natural-language text using server-side project defaults
+/// and **always** enforces `HarnessApprovalMode::Review` (never auto-approving).
+async fn create_order_from_text(
+    State(state): State<HarnessRouteState>,
+    Json(body): Json<HarnessCreateOrderFromTextRequest>,
+) -> Result<Response, Response> {
+    let title = body.title.trim().to_owned();
+    let request_text = body.request_text.trim().to_owned();
+    if title.is_empty() || request_text.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "title and request_text must be non-empty",
+        ));
+    }
+    let admiral = Arc::clone(&state.admiral);
+    let (receipt, order_id) = tokio::task::spawn_blocking(move || {
+        let now = admiral.clock().now_utc().to_rfc3339();
+        // Resolve project base_ref and deliver mode from configured or registered projects.
+        let cfg_proj = admiral
+            .config()
+            .projects
+            .iter()
+            .find(|p| p.id == body.project_id);
+        let registered = admiral
+            .projects_list()
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.project_id == body.project_id));
+        if cfg_proj.is_none() && registered.is_none() {
+            return Err(StoreError::Invalid(format!(
+                "unknown project {}",
+                body.project_id.as_str()
+            )));
+        }
+        let base_ref = cfg_proj
+            .map(|p| p.base_ref.clone())
+            .or_else(|| registered.map(|p| p.base_ref))
+            .unwrap_or_else(|| "main".into());
+        let deliver = cfg_proj
+            .map(|p| p.deliver)
+            .unwrap_or(HarnessDeliverMode::PullRequest);
+        let order_id = {
+            let short_hash = admiralty_core::content_digest(&serde_json::json!({
+                "command_id": body.command_id,
+                "project_id": body.project_id.as_str(),
+                "title": title,
+            }))
+            .unwrap_or_else(|_| "00000000".into());
+            let hex = short_hash.strip_prefix("sha256:").unwrap_or(&short_hash);
+            let suffix: String = hex.chars().take(10).collect();
+            format!("wo-{suffix}")
+        };
+        let root_id = RootId::new(format!("root-{order_id}"))
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let spec = HarnessOrderSpec {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            order_id: order_id.clone(),
+            root_id,
+            title: title.clone(),
+            request_text: request_text.clone(),
+            targets: vec![HarnessOrderTarget {
+                project_id: body.project_id,
+                base_ref,
+                deliver,
+            }],
+            outcomes: vec![HarnessOutcomeSpec {
+                id: "O1".into(),
+                text: title,
+                source_quote: body.source_quote,
+            }],
+            budget: HarnessOrderBudget {
+                max_cost_microusd: DecimalU64::new(25_000_000),
+                max_input_tokens: DecimalU64::new(5_000_000),
+                max_output_tokens: DecimalU64::new(1_000_000),
+                max_wall_secs: 3_600,
+                max_total_attempts: 16,
+            },
+            // Always require human plan review for text/voice intake (never Auto).
+            approval: HarnessApprovalMode::Review,
+            requested_planner_profile: None,
+            requested_worker_profile: None,
+        };
+        let cmd_id = body.command_id.clone();
+        let origin = body.origin.clone();
+        let receipt = admiral.store().harness(HarnessCommandEnvelope {
+            command_id: body.command_id,
+            observed_utc: now.clone(),
+            command: HarnessCommand::CreateOrder { spec },
+        })?;
+        if !receipt.duplicate {
+            record_command_origin(
+                &admiral,
+                &cmd_id,
+                &order_id,
+                "create_order_from_text",
+                origin.as_ref(),
+                &now,
+            );
+        }
+        Ok::<_, StoreError>((receipt, order_id))
+    })
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "create order from text failed",
+        )
+    })?
+    .map_err(map_store_error)?;
+    let mut resp = serde_json::to_value(receipt_response(receipt, Some("draft".into())))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("order_id".into(), serde_json::json!(order_id));
+        obj.insert("approval".into(), serde_json::json!({"mode": "review"}));
+    }
+    Ok(ok_no_store(resp))
+}
+
+async fn portfolio_what_if(
+    State(state): State<HarnessRouteState>,
+    Json(body): Json<admiralty_harness::CapacityWhatIfInput>,
+) -> Result<Response, Response> {
+    let _permit = state
+        .reads
+        .acquire()
+        .await
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "read capacity unavailable"))?;
+    let admiral = Arc::clone(&state.admiral);
+    let preview = tokio::task::spawn_blocking(move || admiral.portfolio_what_if(&body))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "what-if task failed"))?
+        .map_err(map_admiral_error)?;
+    Ok(ok_no_store(preview))
+}
+
+/// Read-only command receipt lookup for receipt-only reconciliation after disconnect.
+/// Returns `200 OK` with the exact durable `HarnessCommandReceiptResponse` (never mutates),
+/// or `404 Not Found` if `command_id` has not been durably committed.
+async fn command_lookup(
+    State(state): State<HarnessRouteState>,
+    RoutePath(command_id): RoutePath<String>,
+) -> Result<Response, Response> {
+    if command_id.is_empty() || command_id.len() > 256 || command_id.chars().any(char::is_control) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid command_id"));
+    }
+    let _permit = state
+        .reads
+        .acquire()
+        .await
+        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "read capacity unavailable"))?;
+    let admiral = Arc::clone(&state.admiral);
+    let found = tokio::task::spawn_blocking(move || {
+        match admiral
+            .store()
+            .harness_query(HarnessQuery::GetCommandReceipt { command_id })?
+        {
+            HarnessQueryResult::CommandReceipt(Some(receipt)) => Ok(Some(receipt)),
+            _ => Ok(None),
+        }
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "command lookup failed"))?
+    .map_err(map_store_error)?;
+    let Some(receipt) = found else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "command receipt not found",
+        ));
+    };
+    Ok(ok_no_store(receipt_response(receipt, None)))
 }
 
 async fn order_detail(
@@ -476,11 +728,14 @@ async fn transition_order_endpoint(
         else {
             return Err(StoreError::Invalid(format!("unknown harness order {oid}")));
         };
+        check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let expected_rev = body.expected_revision.unwrap_or(order.revision);
         let now = admiral.clock().now_utc().to_rfc3339();
+        let cmd_id = body.command_id.clone();
+        let origin = body.origin.clone();
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
-            observed_utc: now,
+            observed_utc: now.clone(),
             command: HarnessCommand::TransitionOrder {
                 order_id: oid.clone(),
                 expected_revision: expected_rev,
@@ -488,6 +743,16 @@ async fn transition_order_endpoint(
                 event,
             },
         })?;
+        if !receipt.duplicate {
+            record_command_origin(
+                &admiral,
+                &cmd_id,
+                &oid,
+                "transition_order",
+                origin.as_ref(),
+                &now,
+            );
+        }
         let updated_state = admiral
             .query_order(&oid)
             .ok()
@@ -526,6 +791,7 @@ async fn approve_order(
         else {
             return Err(StoreError::Invalid(format!("unknown harness order {oid}")));
         };
+        check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let default_rev = if order.active_plan_revision > 0 {
             order.active_plan_revision
         } else {
@@ -534,9 +800,11 @@ async fn approve_order(
         let plan_revision = body.plan_revision.unwrap_or(default_rev);
         let expected_rev = body.expected_revision.unwrap_or(order.revision);
         let now = admiral.clock().now_utc().to_rfc3339();
+        let cmd_id = body.command_id.clone();
+        let origin = body.origin.clone();
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
-            observed_utc: now,
+            observed_utc: now.clone(),
             command: HarnessCommand::ApprovePlan {
                 order_id: oid.clone(),
                 plan_revision,
@@ -544,6 +812,16 @@ async fn approve_order(
                 expected_captain_epoch: order.captain_epoch,
             },
         })?;
+        if !receipt.duplicate {
+            record_command_origin(
+                &admiral,
+                &cmd_id,
+                &oid,
+                "approve_plan",
+                origin.as_ref(),
+                &now,
+            );
+        }
         let updated_state = admiral
             .query_order(&oid)
             .ok()
@@ -620,7 +898,36 @@ async fn cancel_order(
                 .stop(&run_id, Duration::from_secs(2));
         }
     }
-    transition_order_endpoint(state, id, body, HarnessOrderEvent::Cancel, false).await
+    let admiral_for_lanes = Arc::clone(&state.admiral);
+    let oid_for_lanes = id.clone();
+    let res = transition_order_endpoint(state, id, body, HarnessOrderEvent::Cancel, false).await?;
+    // Retire active lanes owned by the cancelled order so writer locks are released cleanly.
+    let _ = tokio::task::spawn_blocking(move || {
+        let now = admiral_for_lanes.clock().now_utc().to_rfc3339();
+        if let Ok(HarnessQueryResult::Lanes(lanes)) =
+            admiral_for_lanes
+                .store()
+                .harness_query(HarnessQuery::ListLanes {
+                    order_id: Some(oid_for_lanes.clone()),
+                })
+        {
+            for lane in lanes {
+                if lane.state.holds_writer_lock() {
+                    let _ = admiral_for_lanes.store().harness(HarnessCommandEnvelope {
+                        command_id: format!("cancel-retire:{oid_for_lanes}:{}", lane.lane_id),
+                        observed_utc: now.clone(),
+                        command: HarnessCommand::UpdateLaneState {
+                            lane_id: lane.lane_id,
+                            state: HarnessLaneState::Retired,
+                            head_commit: lane.head_commit,
+                        },
+                    });
+                }
+            }
+        }
+    })
+    .await;
+    Ok(res)
 }
 
 async fn note_order(
@@ -640,17 +947,18 @@ async fn note_order(
         })?;
     let admiral = Arc::clone(&state.admiral);
     let receipt = tokio::task::spawn_blocking(move || {
-        if admiral
+        let Some(order) = admiral
             .query_order(&id)
             .map_err(|e| StoreError::Invalid(e.to_string()))?
-            .is_none()
-        {
+        else {
             return Err(StoreError::Invalid(format!("unknown harness order {id}")));
-        }
+        };
+        check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let now = admiral.clock().now_utc().to_rfc3339();
         let payload_json = serde_json::json!({
             "author": "operator",
             "note": text,
+            "origin": body.origin,
         })
         .to_string();
         let decision_id = format!("note-{}", body.command_id);
@@ -686,12 +994,14 @@ async fn land_order(
         else {
             return Err(StoreError::Invalid(format!("unknown harness order {oid}")));
         };
+        check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let now = admiral.clock().now_utc().to_rfc3339();
         let decision_id = format!("land-{}", body.command_id);
         let payload_json = serde_json::json!({
             "requested_by": "operator",
             "reason": body.reason.unwrap_or_else(|| "operator requested landing".into()),
             "order_state_at_request": order.state.as_str(),
+            "origin": body.origin,
         })
         .to_string();
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
@@ -726,22 +1036,23 @@ async fn retry_task(
     let admiral = Arc::clone(&state.admiral);
     let order_id = body.order_id.clone();
     let receipt = tokio::task::spawn_blocking(move || {
-        if admiral
+        let Some(order) = admiral
             .query_order(&body.order_id)
             .map_err(|e| StoreError::Invalid(e.to_string()))?
-            .is_none()
-        {
+        else {
             return Err(StoreError::Invalid(format!(
                 "unknown harness order {}",
                 body.order_id
             )));
-        }
+        };
+        check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let now = admiral.clock().now_utc().to_rfc3339();
         let decision_id = format!("retry-{}", body.command_id);
         let payload_json = serde_json::json!({
             "requested_by": "operator",
             "task_id": task_id.as_str(),
             "reason": body.reason.unwrap_or_else(|| "operator requested retry".into()),
+            "origin": body.origin,
         })
         .to_string();
         admiral.store().harness(HarnessCommandEnvelope {

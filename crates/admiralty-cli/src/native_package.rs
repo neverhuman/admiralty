@@ -28,7 +28,7 @@ const GENERATED_GUARD_ENTRY: &[u8] =
     include_bytes!("../../../packages/contracts/generated/validators.mjs");
 // This deliberately exact allowlist is reviewed with the public generator. A
 // release never discovers dependencies by traversing a source directory.
-const GENERATED_GUARD_MODULES: [(&str, &[u8]); 34] = [
+const GENERATED_GUARD_MODULES: [(&str, &[u8]); 37] = [
     (
         "validators-base.mjs",
         include_bytes!("../../../packages/contracts/generated/validators-base.mjs"),
@@ -190,6 +190,18 @@ const GENERATED_GUARD_MODULES: [(&str, &[u8]); 34] = [
     (
         "validators-harness-summary.mjs",
         include_bytes!("../../../packages/contracts/generated/validators-harness-summary.mjs"),
+    ),
+    (
+        "validators-hub-feed-leaf.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-hub-feed-leaf.mjs"),
+    ),
+    (
+        "validators-hub-feed-delta.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-hub-feed-delta.mjs"),
+    ),
+    (
+        "validators-hub-feed-snapshot.mjs",
+        include_bytes!("../../../packages/contracts/generated/validators-hub-feed-snapshot.mjs"),
     ),
 ];
 type FileIdentity = (u64, u64, u64, i64, i64, i64, i64, u64);
@@ -581,20 +593,27 @@ fn validate_generated_entry_format(bytes: &[u8]) -> Result<(), PackageError> {
         .collect();
     let mut expected = Vec::new();
     for (name, _) in GENERATED_GUARD_MODULES {
-        let exports = if name == "validators-base.mjs" {
-            "validateTaskContract, validateCoordinationMessage, validateDomainEvent, validateDomainEventV2".to_owned()
-        } else {
-            let stem = name
-                .strip_prefix("validators-")
-                .and_then(|stem| stem.strip_suffix(".mjs"))
-                .ok_or_else(invalid)?;
-            let mut function = "validate".to_owned();
-            for component in stem.split('-') {
-                let mut letters = component.chars();
-                function.extend(letters.next().ok_or_else(invalid)?.to_uppercase());
-                function.extend(letters);
+        let exports = match name {
+            "validators-base.mjs" => {
+                "validateTaskContract, validateCoordinationMessage, validateDomainEvent, validateDomainEventV2"
+                    .to_owned()
             }
-            function
+            "validators-hub-feed-leaf.mjs" => "validateFeedLeaf".to_owned(),
+            "validators-hub-feed-delta.mjs" => "validateFeedDelta".to_owned(),
+            "validators-hub-feed-snapshot.mjs" => "validateFeedSnapshot".to_owned(),
+            _ => {
+                let stem = name
+                    .strip_prefix("validators-")
+                    .and_then(|stem| stem.strip_suffix(".mjs"))
+                    .ok_or_else(invalid)?;
+                let mut function = "validate".to_owned();
+                for component in stem.split('-') {
+                    let mut letters = component.chars();
+                    function.extend(letters.next().ok_or_else(invalid)?.to_uppercase());
+                    function.extend(letters);
+                }
+                function
+            }
         };
         expected.push(format!("export {{ {exports} }} from './{name}';"));
     }
@@ -1382,7 +1401,7 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 const guards = await import(pathToFileURL(process.argv[1]).href);
 const fixtures = JSON.parse(process.argv[2]);
-assert.equal(Object.keys(guards).filter(name => name.startsWith('validate')).length, 37);
+assert.equal(Object.keys(guards).filter(name => name.startsWith('validate')).length, 40);
 for (const [name, value] of Object.entries(fixtures)) assert.equal(guards[`validate${name}`](value), true, name);
 const task = fixtures.Workplan.tasks[0];
 assert.equal(guards.validateTaskContract(task), true);
@@ -1407,7 +1426,7 @@ const requirements = fixtures.ExecutionRequirementsV2;
 for (const amount of ['01', '18446744073709551616', 9007199254740992]) {
   assert.equal(guards.validateExecutionRequirementsV2({...requirements,runner:{...requirements.runner,budget_requirement:{...requirements.runner.budget_requirement,amount}}}),false);
 }
-console.log('all 37 staged public guards passed real import, closed-input and precision checks');
+console.log('all 40 staged public guards passed real import, closed-input and precision checks');
 "#;
         let stdout_path = root.path().join("node-guard-stdout.log");
         let stderr_path = root.path().join("node-guard-stderr.log");
@@ -1467,7 +1486,7 @@ console.log('all 37 staged public guards passed real import, closed-input and pr
             "real staged guard smoke failed: {}",
             read_output(&stderr_path)?
         );
-        assert!(read_output(&stdout_path)?.contains("all 37 staged public guards passed"));
+        assert!(read_output(&stdout_path)?.contains("all 40 staged public guards passed"));
         Ok(())
     }
 

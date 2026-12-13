@@ -42,6 +42,15 @@ pub enum ProjectApprovalSetting {
     Auto,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectForge {
+    #[default]
+    Github,
+    Jeryu,
+    Local,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlapPolicy {
@@ -125,6 +134,14 @@ pub struct ProjectConfig {
     pub allow_bypass: bool,
     pub approval: ProjectApprovalSetting,
     pub deliver: HarnessDeliverMode,
+    #[serde(default)]
+    pub forge: ProjectForge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub auto_merge: bool,
     #[serde(default)]

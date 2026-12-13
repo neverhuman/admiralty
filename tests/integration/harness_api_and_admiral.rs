@@ -158,6 +158,10 @@ fn build_test_harness(
         allow_bypass: false,
         approval: ProjectApprovalSetting::Review,
         deliver: HarnessDeliverMode::BranchOnly,
+        forge: admiralty_harness::ProjectForge::Github,
+        forge_slug: None,
+        say: None,
+        aliases: Vec::new(),
         auto_merge: false,
         allowed_providers: vec!["fake".into()],
         protected_paths: Vec::new(),
@@ -1161,4 +1165,294 @@ async fn scoped_mcp_worker_tools_and_post_exit_token_revocation() {
 
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn hub_feed_v1_owner_intake_command_lookup_and_subject_digest_cas() {
+    let dir = TempDir::new().expect("tempdir");
+    let (store, admiral, _probe, _clock, _repo_alpha, _repo_beta) =
+        build_test_harness(&dir, OverlapPolicy::Warn);
+
+    // Write a private observer status snapshot containing `dee/widgets` so Hub projection
+    // exercises multi-source correlation alongside native harness entities.
+    let status_file = dir.path().join("observer-status.json");
+    let observer_doc = json!({
+        "generated_utc": "2026-12-13T01:25:00Z",
+        "order": ["widgets"],
+        "project_catalog": [
+            {
+                "id": "widgets",
+                "name": "widgets",
+                "repository": "/srv/projects/widgets",
+                "say": "widgets",
+                "aliases": ["dee widgets"],
+                "forge": "dee/widgets"
+            }
+        ],
+        "projects": {
+            "widgets": {
+                "name": "widgets",
+                "repository": "/srv/projects/widgets",
+                "origin_url": "https://git.jeryu.ai/git/dee/widgets.git",
+                "counts": { "done": 61, "total": 65, "in_progress": 2, "blocked": 1 },
+                "pr": { "number": 1, "state": "open", "ci": "failure" }
+            }
+        },
+        "jankurai": {
+            "projects": {
+                "widgets": {
+                    "status": "observed",
+                    "score": 91,
+                    "decision": "pass",
+                    "minimum_score": 85,
+                    "hard_findings": 0
+                }
+            }
+        },
+        "hosts": {
+            "forge": { "reachable": true, "severity": "green", "load_pct": 24.5 }
+        },
+        "collector": { "duration_ms": 180 }
+    });
+    fs::write(
+        &status_file,
+        serde_json::to_vec_pretty(&observer_doc).expect("json"),
+    )
+    .expect("write observer status");
+
+    let server_cfg = ServerConfig {
+        listen: SocketAddr::from(([127, 0, 0, 1], 18996)),
+        simulated: false,
+        token: Some(TEST_TOKEN.into()),
+        assets: None,
+        legacy: Some(admiralty_server::legacy::LegacyConfig {
+            status_file: status_file.clone(),
+            index_file: None,
+            public_read: false,
+        }),
+        models_file: None,
+    };
+
+    // 1. Even with harness disabled (`app`), `/hub/v1/snapshot` is mounted and authenticated.
+    let obs_only_router = app(store.clone(), server_cfg.clone()).expect("obs-only app");
+    let unauth = obs_only_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/hub/v1/snapshot")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let obs_snap_resp = obs_only_router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/hub/v1/snapshot")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(obs_snap_resp.status(), StatusCode::OK);
+
+    // 2. Full router with harness enabled: create order via `/v2/harness/orders/from-text`.
+    let router =
+        app_with_harness_routes(store.clone(), server_cfg, None, None, Some(admiral.clone()))
+            .expect("full app");
+
+    let create_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v2/harness/orders/from-text")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "command_id": "cmd-from-text-1",
+                        "project_id": "alpha",
+                        "title": "Fix widgets CI failure",
+                        "request_text": "Investigate and fix failing CI checks in widgets PR #1.",
+                        "origin": {
+                            "channel": "jarvis_voice",
+                            "reference": "utterance-42",
+                            "sha256": "sha256:0123456789abcdef"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_bytes = to_bytes(create_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let created: Value = serde_json::from_slice(&create_bytes).expect("json");
+    assert_eq!(created["approval"]["mode"], "review");
+    let order_id = created["order_id"].as_str().expect("order_id").to_owned();
+
+    // 3. Read-only receipt-only command lookup (`GET /v2/harness/commands/{command_id}`).
+    let lookup_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v2/harness/commands/cmd-from-text-1")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(lookup_ok.status(), StatusCode::OK);
+    let lookup_body: Value = serde_json::from_slice(
+        &to_bytes(lookup_ok.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(lookup_body["command_id"], "cmd-from-text-1");
+
+    let lookup_missing = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v2/harness/commands/never-executed-id")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(lookup_missing.status(), StatusCode::NOT_FOUND);
+
+    // 4. `subject_digest` CAS enforcement: wrong digest -> 409 Conflict!
+    let bad_digest = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v2/harness/orders/{order_id}/note"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "command_id": "cmd-note-bad-digest",
+                        "note": "Should be rejected due to stale digest",
+                        "origin": {
+                            "channel": "jarvis_voice",
+                            "subject_digest": "sha256:stale-digest-value"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(bad_digest.status(), StatusCode::CONFLICT);
+
+    // Matching digest succeeds (200 OK).
+    let order = admiral
+        .query_order(&order_id)
+        .expect("query")
+        .expect("order exists");
+    let current_digest = admiralty_core::hub_feed::order_digest(&order);
+    let good_digest = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v2/harness/orders/{order_id}/note"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "command_id": "cmd-note-good-digest",
+                        "note": "Confirmed with matching digest",
+                        "origin": {
+                            "channel": "jarvis_voice",
+                            "subject_digest": current_digest
+                        }
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(good_digest.status(), StatusCode::OK);
+
+    // 5. Read-only portfolio what-if endpoint (zero model turns, non-preemptive).
+    let what_if_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v2/harness/portfolio/what-if")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "target_order_id": order_id,
+                        "extra_order": null,
+                        "boost_priority": 5,
+                        "override_max_workers": 4
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(what_if_resp.status(), StatusCode::OK);
+    let what_if: Value = serde_json::from_slice(
+        &to_bytes(what_if_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(what_if["non_preemptive"], true);
+
+    // 6. Full `/hub/v1/snapshot` combines observer (`dee/widgets`) and harness (`alpha`, `beta`).
+    let snap_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/hub/v1/snapshot")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_bytes = to_bytes(snap_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body");
+    let snap: Value = serde_json::from_slice(&snap_bytes).expect("json");
+    assert_eq!(snap["schema"], "isr.feed/v1");
+    assert_eq!(snap["source"], "admiralty");
+    assert!(
+        snap["entities"]
+            .as_array()
+            .expect("entities")
+            .iter()
+            .any(|e| e["refs"]["forge"] == "dee/widgets"),
+        "expected dee/widgets entity in /hub/v1/snapshot"
+    );
+    if let Ok(dest) = std::env::var("ADMIRALTY_WRITE_HUB_FIXTURE") {
+        fs::write(&dest, serde_json::to_vec_pretty(&snap).expect("pretty"))
+            .expect("write hub fixture");
+    }
 }

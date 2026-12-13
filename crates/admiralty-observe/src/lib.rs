@@ -27,6 +27,8 @@ pub fn now_utc() -> String {
 pub async fn cycle(config: &config::ObserveConfig) -> Result<serde_json::Value> {
     use serde_json::json;
     use std::time::Instant;
+    let effective = config.with_dynamic_projects();
+    let config = &effective;
     let started = Instant::now();
     // Read the last published snapshot once: Git uses it to retain the last
     // successful facts and health uses it for alert deduplication.
@@ -81,7 +83,14 @@ pub async fn cycle(config: &config::ObserveConfig) -> Result<serde_json::Value> 
         config
             .projects
             .iter()
-            .map(|p| json!({"id":p.id,"name":p.name}))
+            .map(|p| json!({
+                "id": p.id,
+                "name": p.name,
+                "repository": p.repository.display().to_string(),
+                "say": p.say,
+                "aliases": p.aliases,
+                "forge": p.forge,
+            }))
             .collect::<Vec<_>>()
     );
     // Disk growth needs retained samples; a failure keeps growth unknown.

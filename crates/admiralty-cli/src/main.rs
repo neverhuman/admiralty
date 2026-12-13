@@ -15,6 +15,7 @@ pub mod native_recovery;
 mod node;
 pub mod ops;
 mod order_cmd;
+mod owner_tools;
 mod preview;
 mod provider_cmd;
 mod release_evidence;
@@ -91,6 +92,9 @@ const SCHEMA_FILES: &[&str] = &[
     "harness-attempt-verdict.schema.json",
     "harness-worker-handoff.schema.json",
     "harness-summary.schema.json",
+    "hub-feed-leaf.schema.json",
+    "hub-feed-delta.schema.json",
+    "hub-feed-snapshot.schema.json",
 ];
 
 #[derive(Parser)]
@@ -113,6 +117,8 @@ enum Command {
     },
     /// Narrow authenticated agent tools, CLI JSON fallback and MCP stdio.
     AgentTools(agent_tools::AgentToolsArgs),
+    /// Authenticated owner-tier control tools, CLI JSON fallback and MCP 2026-07-28 stdio.
+    OwnerTools(owner_tools::OwnerToolsArgs),
     /// Enroll nodes, deliver authenticated observations and transfer artifacts.
     #[cfg(unix)]
     Node(node::NodeArgs),
@@ -814,6 +820,11 @@ fn schema_documents() -> CliResult<Vec<(&'static str, Vec<u8>)>> {
         serde_json::to_value(schemars::schema_for!(
             admiralty_core::harness::HarnessSummary
         ))?,
+        serde_json::to_value(schemars::schema_for!(admiralty_core::hub_feed::FeedLeaf))?,
+        serde_json::to_value(schemars::schema_for!(admiralty_core::hub_feed::FeedDelta))?,
+        serde_json::to_value(schemars::schema_for!(
+            admiralty_core::hub_feed::FeedSnapshot
+        ))?,
     ];
     SCHEMA_FILES
         .iter()
@@ -1072,6 +1083,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             directory.close()?;
         }
         Command::AgentTools(args) => args.run()?,
+        Command::OwnerTools(args) => args.run()?,
         Command::Chat { command } => match command {
             ChatCommand::Inbox { directory } => print_json(serde_json::to_value(
                 admiralty_server::operator_chat::inbox(&directory)?,

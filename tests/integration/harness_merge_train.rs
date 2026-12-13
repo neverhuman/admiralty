@@ -1003,6 +1003,7 @@ fn delivery_handles_base_drift_superseding_pr_and_lost_merge_response_reconcilia
         &DeliveryTargetConfig {
             project_id: proj.clone(),
             repo_path: repo.clone(),
+            forge: admiralty_harness::ProjectForge::Github,
             repository_slug: "neverhuman/admiralty".into(),
             remote_name: "origin".into(),
             base_ref: "main".into(),
@@ -1058,12 +1059,13 @@ fn delivery_handles_base_drift_superseding_pr_and_lost_merge_response_reconcilia
         Some(&mut forge),
         &spec,
         &DeliveryTargetConfig {
-            project_id: proj,
+            project_id: proj.clone(),
             repo_path: repo.clone(),
+            forge: admiralty_harness::ProjectForge::Github,
             repository_slug: "neverhuman/admiralty".into(),
             remote_name: "origin".into(),
             base_ref: "main".into(),
-            original_base_commit: base_head,
+            original_base_commit: base_head.clone(),
             deliver_mode: HarnessDeliverMode::PullRequest,
             auto_merge: true,
             pr_ordinal: 2,
@@ -1090,4 +1092,34 @@ fn delivery_handles_base_drift_superseding_pr_and_lost_merge_response_reconcilia
     let bare_branches = git(&bare, &["branch", "--list"]);
     assert!(bare_branches.contains("adm/wo-ord-deliv/pr-1"));
     assert!(bare_branches.contains("adm/wo-ord-deliv/pr-2"));
+
+    // 4. ProjectForge::Jeryu fails closed on PullRequest without pushing any orphan branch.
+    let jeryu_err = deliver_order_target(
+        &gate,
+        &wt_mgr,
+        Some(&mut forge),
+        &spec,
+        &DeliveryTargetConfig {
+            project_id: proj,
+            repo_path: repo.clone(),
+            forge: admiralty_harness::ProjectForge::Jeryu,
+            repository_slug: "dee/widgets".into(),
+            remote_name: "origin".into(),
+            base_ref: "main".into(),
+            original_base_commit: base_head,
+            deliver_mode: HarnessDeliverMode::PullRequest,
+            auto_merge: false,
+            pr_ordinal: 3,
+            final_checks: Vec::new(),
+            check_config: CheckRunConfig::default(),
+            pr_body_markdown: "Jeryu PR attempt".into(),
+        },
+    )
+    .expect_err("Jeryu forge must fail closed on PullRequest delivery");
+    assert!(
+        jeryu_err.to_string().contains("ProjectForge::Jeryu"),
+        "unexpected error: {jeryu_err}"
+    );
+    let bare_branches_after = git(&bare, &["branch", "--list"]);
+    assert!(!bare_branches_after.contains("adm/wo-ord-deliv/pr-3"));
 }

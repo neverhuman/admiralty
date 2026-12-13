@@ -29,7 +29,7 @@ use admiralty_core::{
         HarnessMergeQueueItem, HarnessOrderDetailResponse, HarnessOrderEvent, HarnessOrderRecord,
         HarnessOrderState, HarnessPathOverlap, HarnessPlanProposal, HarnessPoolStatus,
         HarnessProjectEntry, HarnessSummary, HarnessSummaryResponse, HarnessWorktreesResponse,
-        OrderDemand, SlotGrant, allocate_slots, paths_overlap,
+        OrderDemand, SlotGrant, allocate_slots, evaluate_order_readiness, paths_overlap,
     },
     interfaces::DecimalU64,
 };
@@ -810,6 +810,131 @@ impl Admiral {
         })
     }
 
+    /// Evaluates a read-only, non-preemptive capacity what-if preview without mutating
+    /// deficit state or launching any model turns.
+    pub fn portfolio_what_if(
+        &self,
+        input: &crate::portfolio::CapacityWhatIfInput,
+    ) -> Result<crate::portfolio::CapacityWhatIfPreview, AdmiralError> {
+        let active_attempts = match self.store.harness_query(HarnessQuery::ListActiveAttempts)? {
+            HarnessQueryResult::Attempts(list) => list,
+            _ => Vec::new(),
+        };
+        let active_lanes = match self
+            .store
+            .harness_query(HarnessQuery::ListLanes { order_id: None })?
+        {
+            HarnessQueryResult::Lanes(list) => list,
+            _ => Vec::new(),
+        };
+        let host_active = u16::try_from(active_attempts.len()).unwrap_or(u16::MAX);
+        let host = self.host_guard.evaluate(host_active);
+        let overlaps = self.detect_overlaps()?;
+        let pools = self.build_pool_statuses(&active_attempts)?;
+        let attention = self.collect_attention(&host, &overlaps, &pools)?;
+        let all_orders = self.query_orders(None, 256)?;
+        let now_utc = self.clock.now_utc();
+
+        let mut active_usage = ActiveUsage {
+            host_active_workers: host_active,
+            ..ActiveUsage::default()
+        };
+        for lane in &active_lanes {
+            if lane.state.holds_writer_lock() {
+                *active_usage
+                    .project_active_lanes
+                    .entry(lane.project_id.clone())
+                    .or_default() += 1;
+            }
+        }
+        for att in &active_attempts {
+            if let Some(pool) = self.pool_for_profile(&att.profile_id) {
+                *active_usage.pool_active_workers.entry(pool).or_default() += 1;
+            }
+        }
+        for pool in &pools {
+            if pool.exhausted_until_utc.is_some() {
+                active_usage.exhausted_pools.insert(pool.pool_id.clone());
+            }
+        }
+
+        let mut allocator_cfg = AllocatorConfig {
+            host_max_workers: self.config.host.max_workers,
+            aging_secs: self.options.aging_secs,
+            project_max_lanes: BTreeMap::new(),
+            pool_max_concurrent: BTreeMap::new(),
+        };
+        for proj in &self.config.projects {
+            allocator_cfg
+                .project_max_lanes
+                .insert(proj.id.clone(), proj.max_active_lanes);
+        }
+        for pool in &self.config.pools {
+            allocator_cfg
+                .pool_max_concurrent
+                .insert(pool.id.clone(), pool.max_concurrent);
+        }
+
+        let priorities = self
+            .order_priorities
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut demands = Vec::new();
+        for order in all_orders
+            .iter()
+            .filter(|o| o.state == HarnessOrderState::Running)
+        {
+            let Some(primary_target) = order.spec.targets.first() else {
+                continue;
+            };
+            let active_for_order = active_attempts
+                .iter()
+                .filter(|a| a.order_id == order.order_id)
+                .count();
+            let ready_estimate = self.estimate_ready_tasks(order, active_for_order)?;
+            let age_secs = DateTime::parse_from_rfc3339(&order.updated_utc)
+                .map(|ts| {
+                    now_utc
+                        .signed_duration_since(ts.with_timezone(&Utc))
+                        .num_seconds()
+                        .max(0) as u64
+                })
+                .unwrap_or(0);
+            let default_profile = order
+                .spec
+                .requested_worker_profile
+                .as_deref()
+                .or_else(|| self.config.roles.worker.models.first().map(String::as_str));
+            let pool_id = default_profile.and_then(|p| self.pool_for_profile(p));
+
+            demands.push(OrderDemand {
+                order_id: order.order_id.clone(),
+                project_id: primary_target.project_id.clone(),
+                pool_id,
+                priority: priorities.get(&order.order_id).copied().unwrap_or(0),
+                ready_tasks: ready_estimate,
+                active_workers: u16::try_from(active_for_order).unwrap_or(u16::MAX),
+                oldest_waiting_secs: age_secs,
+            });
+        }
+
+        let base_deficit = self
+            .deficit_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Ok(crate::portfolio::preview_capacity_what_if(
+            &demands,
+            &active_usage,
+            &allocator_cfg,
+            &base_deficit,
+            input,
+            &attention,
+            &all_orders,
+        ))
+    }
+
     /// Builds the `/v2/harness/summary` response DTO.
     pub fn summary(&self) -> Result<HarnessSummaryResponse, AdmiralError> {
         let _ = self.expire_pool_backoffs()?;
@@ -1404,8 +1529,20 @@ impl Admiral {
         active_for_order: usize,
     ) -> Result<u16, AdmiralError> {
         let Some((plan, _)) = self.query_order_plan(order)? else {
-            return Ok(1);
+            return Ok(u16::from(active_for_order == 0));
         };
+        let snap = self.store.snapshot()?;
+        let report = evaluate_order_readiness(&order.order_id, Some(&plan), &snap.projection.tasks);
+        // If tasks haven't been submitted to the store yet (e.g., unit tests inserting plan only),
+        // fall back cleanly to accepted verdicts so readiness never collapses to 0 prematurely.
+        let any_in_projection = plan.tasks.iter().any(|t| {
+            t.task_id_for_order(&order.order_id)
+                .ok()
+                .is_some_and(|tid| snap.projection.tasks.contains_key(&tid))
+        });
+        if any_in_projection {
+            return Ok(report.dispatchable_u16());
+        }
         let verdicts = match self.store.harness_query(HarnessQuery::ListVerdicts {
             order_id: Some(order.order_id.clone()),
         })? {
@@ -1542,7 +1679,11 @@ pub fn project_config_to_captain_context(
     CaptainProjectContext {
         project_id: p.id.clone(),
         repo_path: p.repo.clone(),
-        repository_slug: format!("local/{}", p.id.as_str()),
+        forge: p.forge,
+        repository_slug: p
+            .forge_slug
+            .clone()
+            .unwrap_or_else(|| format!("local/{}", p.id.as_str())),
         remote_name: "origin".into(),
         base_ref: p.base_ref.clone(),
         worktree_root: None,

@@ -4,8 +4,12 @@
 //! identity (Linux `/proc/<pid>/stat` field 22) to prevent PID-reuse false positives,
 //! duplicate launches, or burning coding attempts on daemon crash recovery.
 
-use crate::executor::LocalExecutor;
-use admiralty_core::harness::{HarnessAttemptState, HarnessRejectReason};
+use crate::{authority::HARNESS_CAPTAIN_PRODUCER, executor::LocalExecutor};
+use admiralty_core::{
+    AttemptId, LifecycleAction, LifecycleCommand, PrincipalId, SchedulingState, SourceIdentity,
+    TaskId, content_digest,
+    harness::{HarnessAttemptState, HarnessRejectReason},
+};
 use admiralty_store::{
     Store, StoreError,
     harness::{HarnessCommand, HarnessCommandEnvelope, HarnessQuery, HarnessQueryResult},
@@ -161,6 +165,7 @@ pub fn reconcile_startup(
                     finished_utc: Some(now_utc.to_owned()),
                 },
             })?;
+            requeue_dead_task(store, &attempt.task_id, &attempt.attempt_id, now_utc)?;
             report.abandoned_queued.push(aid);
             continue;
         }
@@ -200,10 +205,107 @@ pub fn reconcile_startup(
                 finished_utc: Some(now_utc.to_owned()),
             },
         })?;
+        requeue_dead_task(store, &attempt.task_id, &attempt.attempt_id, now_utc)?;
         report.recovered_dead.push(aid);
     }
 
     Ok(report)
+}
+
+/// Closes a dead or abandoned active attempt in the core Store projection and retries
+/// the task back to `Ready` (when attempt budget allows) so restart recovery never leaves
+/// an order permanently stalled on a dead attempt.
+fn requeue_dead_task(
+    store: &Store,
+    task_id: &TaskId,
+    attempt_id: &AttemptId,
+    now_utc: &str,
+) -> Result<bool, RecoveryError> {
+    let snap = store.snapshot()?;
+    let Some(tv) = snap.projection.tasks.get(task_id) else {
+        return Ok(false);
+    };
+    if tv.attempt_id.as_ref() != Some(attempt_id) {
+        return Ok(false);
+    }
+    let actor = PrincipalId::new(HARNESS_CAPTAIN_PRODUCER)
+        .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
+    let incarnation = format!("recovery-{}", attempt_id.as_str());
+
+    if matches!(
+        tv.state,
+        SchedulingState::Claimed | SchedulingState::Running | SchedulingState::AwaitingVerification
+    ) {
+        let closure_digest = content_digest(&(attempt_id.as_str(), "recovery:dead-infra"))
+            .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
+        let digest1 = content_digest(tv)
+            .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
+        store.execute_lifecycle(
+            SourceIdentity {
+                producer_id: HARNESS_CAPTAIN_PRODUCER.into(),
+                incarnation: incarnation.clone(),
+                sequence: "1".into(),
+            },
+            LifecycleCommand {
+                protocol_version: 2,
+                task_id: task_id.clone(),
+                expected_task_digest: digest1,
+                actor: actor.clone(),
+                action: LifecycleAction::CloseAttempt {
+                    attempt_id: attempt_id.clone(),
+                    closure_digest,
+                    reason: "startup recovery: worker process no longer alive".into(),
+                    cancelled: false,
+                },
+            },
+            now_utc.to_owned(),
+            None,
+        )?;
+    }
+
+    let snap2 = store.snapshot()?;
+    let Some(tv2) = snap2.projection.tasks.get(task_id) else {
+        return Ok(false);
+    };
+    if tv2.attempt_id.as_ref() != Some(attempt_id)
+        || !matches!(
+            tv2.state,
+            SchedulingState::Failed | SchedulingState::Cancelled
+        )
+    {
+        return Ok(false);
+    }
+    let Some(lifecycle) = &tv2.lifecycle else {
+        return Ok(false);
+    };
+    let Some(closure_digest) = lifecycle.closure_digest.clone() else {
+        return Ok(false);
+    };
+    if lifecycle.attempts.len() >= usize::from(tv2.contract.max_attempts) {
+        return Ok(false);
+    }
+    let digest2 = content_digest(tv2)
+        .map_err(|err| RecoveryError::Io(std::io::Error::other(err.to_string())))?;
+    store.execute_lifecycle(
+        SourceIdentity {
+            producer_id: HARNESS_CAPTAIN_PRODUCER.into(),
+            incarnation,
+            sequence: "2".into(),
+        },
+        LifecycleCommand {
+            protocol_version: 2,
+            task_id: task_id.clone(),
+            expected_task_digest: digest2,
+            actor,
+            action: LifecycleAction::Retry {
+                attempt_id: attempt_id.clone(),
+                closure_digest,
+            },
+        },
+        now_utc.to_owned(),
+        None,
+    )?;
+    Ok(true)
 }
 
 /// Gracefully drains all active runs managed by `LocalExecutor` within `grace` (default 30s).
@@ -230,5 +332,193 @@ mod tests {
         assert!(probe.is_alive(pid, Some(starttime)));
         assert!(!probe.is_alive(pid, Some(starttime.wrapping_add(1))));
         assert!(!probe.is_alive(u32::MAX, Some(1)));
+    }
+
+    struct DeadProbe;
+    impl ProcessLivenessProbe for DeadProbe {
+        fn is_alive(&self, _pid: u32, _expected_starttime: Option<u64>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn reconcile_startup_requeues_running_core_task_after_dead_worker() {
+        use crate::authority::{DecisionLedger, install_trusted_local_authorities};
+        use admiralty_core::{
+            AcceptanceCriterion, CONTRACT_VERSION, CheckSpec, DomainEvent, ProjectId, RootId,
+            TaskContract,
+            harness::{
+                HARNESS_SCHEMA_VERSION, HarnessApprovalMode, HarnessAttemptRecord,
+                HarnessDeliverMode, HarnessOrderBudget, HarnessOrderSpec, HarnessOrderTarget,
+                HarnessOutcomeSpec, HarnessUsageTotals,
+            },
+            interfaces::DecimalU64,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
+        let db = state_dir.join("recovery.db");
+        let ledger = Arc::new(DecisionLedger::new());
+        let store = Store::open_with_startup_authorities(
+            &db,
+            install_trusted_local_authorities(Arc::clone(&ledger)),
+        )
+        .expect("store");
+
+        let proj = ProjectId::new("proj").expect("proj");
+        let root_id = RootId::new("root-rec").expect("root");
+        let task_id = TaskId::new("ord-rec.t1").expect("task");
+        let attempt_id = AttemptId::new("att-rec-1").expect("attempt");
+        let now = "2026-12-01T12:00:00Z";
+
+        let spec = HarnessOrderSpec {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            order_id: "ord-rec".into(),
+            root_id: root_id.clone(),
+            title: "Recovery test".into(),
+            request_text: "Test requeue".into(),
+            targets: vec![HarnessOrderTarget {
+                project_id: proj.clone(),
+                base_ref: "main".into(),
+                deliver: HarnessDeliverMode::LocalFastForward,
+            }],
+            outcomes: vec![HarnessOutcomeSpec {
+                id: "O1".into(),
+                text: "Recovered".into(),
+                source_quote: None,
+            }],
+            budget: HarnessOrderBudget {
+                max_cost_microusd: DecimalU64::new(1_000_000),
+                max_input_tokens: DecimalU64::new(100_000),
+                max_output_tokens: DecimalU64::new(100_000),
+                max_wall_secs: 3600,
+                max_total_attempts: 4,
+            },
+            approval: HarnessApprovalMode::Auto,
+            requested_planner_profile: None,
+            requested_worker_profile: None,
+        };
+        store
+            .harness(HarnessCommandEnvelope {
+                command_id: "rec-create".into(),
+                observed_utc: now.into(),
+                command: HarnessCommand::CreateOrder { spec },
+            })
+            .expect("create order");
+
+        let contract = TaskContract {
+            schema_version: CONTRACT_VERSION,
+            task_id: task_id.clone(),
+            root_id,
+            project_id: proj,
+            revision: 1,
+            title: "Task 1".into(),
+            objective: "Recoverable task".into(),
+            non_goals: Vec::new(),
+            owned_paths: vec!["src/lib.rs".into()],
+            forbidden_paths: Vec::new(),
+            read_first: Vec::new(),
+            dependencies: Vec::new(),
+            criteria: vec![AcceptanceCriterion {
+                id: "ac1".into(),
+                text: "Passes check c1".into(),
+                check_ids: vec!["c1".into()],
+            }],
+            checks: vec![CheckSpec {
+                id: "c1".into(),
+                program: "true".into(),
+                args: Vec::new(),
+                cwd: ".".into(),
+                timeout_secs: 30,
+            }],
+            authority_ref: "ord-rec".into(),
+            max_attempts: 3,
+            simulated: false,
+        };
+        store
+            .append(
+                SourceIdentity {
+                    producer_id: HARNESS_CAPTAIN_PRODUCER.into(),
+                    incarnation: "order-ord-rec".into(),
+                    sequence: "1".into(),
+                },
+                DomainEvent::TaskSubmitted { contract },
+                now.into(),
+            )
+            .expect("submit");
+        store
+            .append(
+                SourceIdentity {
+                    producer_id: "harness.worker".into(),
+                    incarnation: "order-ord-rec".into(),
+                    sequence: "1".into(),
+                },
+                DomainEvent::TaskClaimed {
+                    task_id: task_id.clone(),
+                    revision: 1,
+                    attempt_id: attempt_id.clone(),
+                    owner: PrincipalId::new("harness.worker").expect("owner"),
+                },
+                now.into(),
+            )
+            .expect("claim");
+        store
+            .append(
+                SourceIdentity {
+                    producer_id: "harness.worker".into(),
+                    incarnation: "order-ord-rec".into(),
+                    sequence: "2".into(),
+                },
+                DomainEvent::TaskStarted {
+                    task_id: task_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                },
+                now.into(),
+            )
+            .expect("start");
+        store
+            .harness(HarnessCommandEnvelope {
+                command_id: "rec-start-att".into(),
+                observed_utc: now.into(),
+                command: HarnessCommand::StartAttempt {
+                    attempt: HarnessAttemptRecord {
+                        schema_version: HARNESS_SCHEMA_VERSION,
+                        attempt_id: attempt_id.clone(),
+                        order_id: "ord-rec".into(),
+                        task_id: task_id.clone(),
+                        attempt_number: 1,
+                        counted_attempt: true,
+                        state: HarnessAttemptState::Running,
+                        reject_reason: None,
+                        lane_id: None,
+                        profile_id: "fake-worker".into(),
+                        requested_model: "fake-worker".into(),
+                        observed_model: None,
+                        requested_effort: None,
+                        provider_session_id: None,
+                        candidate_commit: None,
+                        usage: HarnessUsageTotals::default(),
+                        started_utc: now.into(),
+                        finished_utc: None,
+                    },
+                },
+            })
+            .expect("start attempt");
+
+        let report = reconcile_startup(&store, &state_dir, &DeadProbe, "2026-12-01T12:05:00Z")
+            .expect("reconcile");
+        assert_eq!(report.recovered_dead, vec![attempt_id.as_str().to_owned()]);
+
+        let snap = store.snapshot().expect("snapshot");
+        let view = snap.projection.tasks.get(&task_id).expect("task view");
+        assert_eq!(view.state, SchedulingState::Ready);
+        assert!(view.attempt_id.is_none());
     }
 }

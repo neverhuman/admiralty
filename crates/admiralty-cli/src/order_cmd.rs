@@ -163,7 +163,11 @@ fn build_captain(cfg: &HarnessConfig) -> OrderResult<CaptainRunner> {
         projects.push(CaptainProjectContext {
             project_id: p.id.clone(),
             repo_path: p.repo.clone(),
-            repository_slug: format!("local/{}", p.id.as_str()),
+            forge: p.forge,
+            repository_slug: p
+                .forge_slug
+                .clone()
+                .unwrap_or_else(|| format!("local/{}", p.id.as_str())),
             remote_name: "origin".into(),
             base_ref: p.base_ref.clone(),
             worktree_root: None,

@@ -1,7 +1,7 @@
 {
   "name": "@admiralty/contracts",
   "license": "MIT",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "types": "./index.ts",
@@ -129,6 +129,15 @@
     },
     "./harness-summary": {
       "types": "./generated/harness-summary.ts"
+    },
+    "./hub-feed-leaf": {
+      "types": "./generated/hub-feed-leaf.ts"
+    },
+    "./hub-feed-delta": {
+      "types": "./generated/hub-feed-delta.ts"
+    },
+    "./hub-feed-snapshot": {
+      "types": "./generated/hub-feed-snapshot.ts"
     }
   },
   "sideEffects": false
