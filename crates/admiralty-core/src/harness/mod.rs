@@ -10,6 +10,7 @@ pub mod attempt;
 pub mod lint;
 pub mod order;
 pub mod plan;
+pub mod readiness;
 
 pub use allocator::*;
 pub use api::*;
@@ -17,6 +18,7 @@ pub use attempt::*;
 pub use lint::*;
 pub use order::*;
 pub use plan::*;
+pub use readiness::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -1,0 +1,219 @@
+{
+  "$defs": {
+    "FeedAction": {
+      "properties": {
+        "args": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/FeedEffect"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "tool",
+        "args",
+        "effect",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "FeedEffect": {
+      "enum": [
+        "read",
+        "write_reversible",
+        "write_irreversible",
+        "external_comms",
+        "spend"
+      ],
+      "type": "string"
+    },
+    "FeedEntity": {
+      "properties": {
+        "aliases": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "refs": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "say": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "FeedKind": {
+      "enum": [
+        "state",
+        "count",
+        "progress",
+        "percent",
+        "duration_s",
+        "money_usd",
+        "timestamp",
+        "ref",
+        "text",
+        "list",
+        "bool"
+      ],
+      "type": "string"
+    },
+    "FeedLeaf": {
+      "properties": {
+        "about": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "actions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FeedAction"
+          },
+          "type": "array"
+        },
+        "entity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "href": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/FeedKind"
+        },
+        "level": {
+          "$ref": "#/$defs/FeedLevel"
+        },
+        "observed_at": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl_ms": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unknown": {
+          "type": "boolean"
+        },
+        "value": true
+      },
+      "required": [
+        "path",
+        "kind",
+        "value",
+        "level",
+        "observed_at",
+        "unknown"
+      ],
+      "type": "object"
+    },
+    "FeedLevel": {
+      "enum": [
+        "info",
+        "warn",
+        "page"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "entities": {
+      "items": {
+        "$ref": "#/$defs/FeedEntity"
+      },
+      "type": "array"
+    },
+    "generation": {
+      "type": "string"
+    },
+    "leaves": {
+      "items": {
+        "$ref": "#/$defs/FeedLeaf"
+      },
+      "type": "array"
+    },
+    "observed_at": {
+      "type": "string"
+    },
+    "schema": {
+      "type": "string"
+    },
+    "seq": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "source",
+    "generation",
+    "seq",
+    "observed_at",
+    "entities",
+    "leaves"
+  ],
+  "title": "FeedSnapshot",
+  "type": "object"
+}

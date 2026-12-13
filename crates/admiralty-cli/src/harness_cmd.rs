@@ -77,6 +77,30 @@ pub enum ProjectCommand {
         #[arg(long)]
         project_id: Option<String>,
     },
+    /// Dynamically enroll a project JSON manifest into an observer `projects_dir` (`0600`, atomic).
+    Enroll {
+        #[arg(long)]
+        projects_dir: PathBuf,
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        say: Option<String>,
+        #[arg(long)]
+        alias: Vec<String>,
+        #[arg(long)]
+        forge: Option<String>,
+    },
+    /// Retire a dynamically enrolled project from an observer `projects_dir`.
+    Retire {
+        #[arg(long)]
+        projects_dir: PathBuf,
+        #[arg(long)]
+        project_id: String,
+    },
 }
 
 fn open_store(state_dir: &Path) -> HarnessCliResult<(Store, Arc<DecisionLedger>)> {
@@ -272,6 +296,72 @@ pub fn run_project(cmd: ProjectCommand) -> HarnessCliResult<()> {
                 "schema_version": HARNESS_SCHEMA_VERSION,
                 "lanes": lanes,
                 "overlaps": overlaps,
+            }))
+        }
+        ProjectCommand::Enroll {
+            projects_dir,
+            project_id,
+            name,
+            repo,
+            say,
+            alias,
+            forge,
+        } => {
+            let pid = ProjectId::new(project_id)?;
+            if !repo.is_absolute() {
+                return Err("--repo must be an absolute path".into());
+            }
+            fs::create_dir_all(&projects_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&projects_dir, fs::Permissions::from_mode(0o700))?;
+            }
+            let cfg = admiralty_observe::config::ProjectConfig {
+                id: pid.as_str().to_owned(),
+                name: name.unwrap_or_else(|| pid.as_str().to_owned()),
+                repository: repo,
+                say,
+                aliases: alias,
+                forge,
+                tracker: json!({ "kind": "none" }),
+                manager_screen: None,
+                worker_prefixes: Vec::new(),
+                coordination_log: None,
+                git_health: None,
+            };
+            let target = projects_dir.join(format!("{}.json", pid.as_str()));
+            let tmp = projects_dir.join(format!(".{}.json.tmp", pid.as_str()));
+            let mut bytes = serde_json::to_vec_pretty(&cfg)?;
+            bytes.push(b'\n');
+            fs::write(&tmp, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            }
+            fs::rename(&tmp, &target)?;
+            crate::print_json(json!({
+                "enrolled": true,
+                "project_id": pid.as_str(),
+                "manifest": target,
+            }))
+        }
+        ProjectCommand::Retire {
+            projects_dir,
+            project_id,
+        } => {
+            let pid = ProjectId::new(project_id)?;
+            let target = projects_dir.join(format!("{}.json", pid.as_str()));
+            let existed = target.exists();
+            if existed {
+                fs::remove_file(&target)?;
+            }
+            crate::print_json(json!({
+                "retired": true,
+                "existed": existed,
+                "project_id": pid.as_str(),
+                "manifest": target,
             }))
         }
     }

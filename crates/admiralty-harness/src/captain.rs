@@ -7,6 +7,7 @@ use crate::{
     authority::{DecisionLedger, HARNESS_CAPTAIN_PRODUCER},
     baseline::{BaselineProjectContext, PreflightOutcome, run_dispatch_preflight},
     briefs::render_worker_brief,
+    config::ProjectForge,
     decisions::{
         CaptainDecision, DecisionJobConfig, MAX_DECISIONS_PER_TASK, run_captain_decision_job,
     },
@@ -29,7 +30,7 @@ use admiralty_core::{
         HarnessLaneState, HarnessLintPolicy, HarnessOrderEvent, HarnessOrderRecord,
         HarnessOrderSpec, HarnessOrderState, HarnessPlanProposal, HarnessPlannedTask,
         HarnessRejectReason, HarnessRetryDecision, HarnessRole, HarnessTaskKind,
-        HarnessUsageTotals, HarnessWorkerHandoff, next_retry_action,
+        HarnessUsageTotals, HarnessWorkerHandoff, next_retry_action, select_dispatchable_tasks,
     },
     interfaces::DecimalU64,
 };
@@ -135,6 +136,7 @@ impl Clock for FakeClock {
 pub struct CaptainProjectContext {
     pub project_id: ProjectId,
     pub repo_path: PathBuf,
+    pub forge: ProjectForge,
     pub repository_slug: String,
     pub remote_name: String,
     pub base_ref: String,
@@ -1183,14 +1185,16 @@ impl CaptainRunner {
                     let mut final_checks = proj.final_checks.clone();
                     final_checks.extend(proposal.final_checks.iter().map(|c| c.to_check_spec()));
                     let pr_body = format!(
-                        "## Admiralty Work Order `{}` — {}\n\n- Accepted tasks: {}\n- Execution profile: `trusted_local`\n",
+                        "## Admiralty Work Order `{}` — {}\n\n- Accepted tasks: {}\n- Execution profile: `trusted_local`\n\nAdmiralty-Order: {}\n",
                         order.order_id,
                         order.spec.title,
-                        proposal.tasks.len()
+                        proposal.tasks.len(),
+                        order.order_id,
                     );
                     let dcfg = DeliveryTargetConfig {
                         project_id: proj.project_id.clone(),
                         repo_path: proj.repo_path.clone(),
+                        forge: proj.forge,
                         repository_slug: proj.repository_slug.clone(),
                         remote_name: proj.remote_name.clone(),
                         base_ref: target.base_ref.clone(),
@@ -1823,28 +1827,7 @@ fn select_ready_tasks<'a>(
     snap: &admiralty_store::Snapshot,
     order_id: &str,
 ) -> Vec<&'a HarnessPlannedTask> {
-    let mut ready = Vec::new();
-    for task in &proposal.tasks {
-        let Ok(task_id) = task.task_id_for_order(order_id) else {
-            continue;
-        };
-        let Some(view) = snap.projection.tasks.get(&task_id) else {
-            continue;
-        };
-        if view.state != SchedulingState::Ready || view.attempt_id.is_some() {
-            continue;
-        }
-        let cross_ok = task.cross_project_after.iter().all(|dep_key| {
-            TaskId::new(format!("{order_id}.{dep_key}"))
-                .ok()
-                .and_then(|dep_id| snap.projection.tasks.get(&dep_id))
-                .is_some_and(|v| v.state == SchedulingState::Accepted)
-        });
-        if cross_ok {
-            ready.push(task);
-        }
-    }
-    ready
+    select_dispatchable_tasks(proposal, &snap.projection.tasks, order_id)
 }
 
 fn count_accepted_tasks(snap: &admiralty_store::Snapshot, order_id: &str) -> usize {

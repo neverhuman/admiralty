@@ -93,11 +93,16 @@ pub fn seal_and_check_scope(
     session_id: &str,
     snapshot_exclude: &[String],
 ) -> Result<SealOutcome, VerifyError> {
-    let trailers = vec![
+    let mut trailers = vec![
         ("Agent-Task".into(), contract.task_id.to_string()),
         ("Agent-Model".into(), model_name.to_owned()),
         ("Agent-Session".into(), session_id.to_owned()),
     ];
+    if let Some((order_id, _)) = contract.task_id.as_str().split_once('.')
+        && !order_id.is_empty()
+    {
+        trailers.push(("Admiralty-Order".into(), order_id.to_owned()));
+    }
     let snap = wt_mgr.snapshot(
         lane,
         &format!("harness({}): seal candidate work", contract.task_id),

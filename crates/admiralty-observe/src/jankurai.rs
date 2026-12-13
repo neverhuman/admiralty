@@ -10,8 +10,12 @@ use crate::{config::ObserveConfig, io};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
+/// Compact hub summary written by `jankurai audit --hub-summary` (preferred fast path).
+pub const HUB_SUMMARY_PATH: &str = ".jankurai/hub-summary.json";
 /// Default report location written by `jankurai audit` (relative to the repository).
 pub const REPORT_PATH: &str = ".jankurai/repo-score.json";
+/// Hub summaries are compact (<= 4 KiB per spec, bounded at 64 KiB here for safety).
+pub const MAX_HUB_SUMMARY_BYTES: u64 = 64 * 1024;
 /// Reports for large repositories are a few hundred KiB; refuse anything absurd.
 pub const MAX_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CAPS: usize = 32;
@@ -22,15 +26,88 @@ const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "info"];
 pub fn collect(config: &ObserveConfig) -> Value {
     let mut projects = Map::new();
     for project in &config.projects {
-        projects.insert(
-            project.id.clone(),
-            observe(&project.repository.join(REPORT_PATH)),
-        );
+        projects.insert(project.id.clone(), observe_repo(&project.repository));
     }
     json!({
         "report_path": REPORT_PATH,
+        "hub_summary_path": HUB_SUMMARY_PATH,
         "projects": projects,
-        "note": "Latest committed or locally written jankurai report per repository; the observer does not run audits. Missing reports stay missing, never zero."
+        "note": "Latest committed or locally written jankurai hub-summary or repo-score per repository; the observer does not run audits. Missing reports stay missing, never zero."
+    })
+}
+
+/// Prefer `.jankurai/hub-summary.json` (fast path), falling back to `.jankurai/repo-score.json`.
+pub fn observe_repo(repo_path: &Path) -> Value {
+    let hub_path = repo_path.join(HUB_SUMMARY_PATH);
+    if std::fs::symlink_metadata(&hub_path).is_ok() {
+        let modified = std::fs::symlink_metadata(&hub_path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .map(|time| {
+                chrono::DateTime::<chrono::Utc>::from(time)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            });
+        return match io::read_json(&hub_path, MAX_HUB_SUMMARY_BYTES) {
+            Ok(doc) => summarize_hub_summary(&doc, modified),
+            Err(error) => json!({
+                "status": "invalid",
+                "reason": io::clean(&error.to_string()),
+            }),
+        };
+    }
+    observe(&repo_path.join(REPORT_PATH))
+}
+
+/// Reduce a `.jankurai/hub-summary.json` (`jankurai.evidence/v1`) sidecar to observer summary form.
+pub fn summarize_hub_summary(doc: &Value, modified_utc: Option<String>) -> Value {
+    if doc.get("schema").and_then(Value::as_str) != Some("jankurai.evidence/v1")
+        || !doc.get("score").is_some_and(Value::is_number)
+    {
+        return json!({"status": "invalid", "reason": "not a jankurai.evidence/v1 hub-summary"});
+    }
+    let mut findings = Map::new();
+    let mut total = 0_u64;
+    for severity in SEVERITIES {
+        let count = doc["findings_by_severity"][severity].as_u64().unwrap_or(0);
+        findings.insert(severity.to_owned(), json!(count));
+        total += count;
+    }
+    findings.insert("total".into(), json!(total));
+    let caps: Vec<Value> = doc["caps_applied"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_CAPS)
+        .map(|cap| short_text(cap, 96))
+        .filter(|cap| !cap.is_null())
+        .collect();
+    let weakest = doc["weakest_dimension"]
+        .get("name")
+        .map(|n| short_text(n, 96))
+        .unwrap_or(Value::Null);
+    let decision = short_text(&doc["decision"], 32);
+    let passed = decision.as_str().map(|s| s == "pass");
+    json!({
+        "status": "observed",
+        "source_artifact": "hub-summary",
+        "score": bounded_number(&doc["score"]),
+        "raw_score": bounded_number(&doc["raw_score"]),
+        "decision": decision,
+        "minimum_score": bounded_number(&doc["minimum_score"]),
+        "passed": passed,
+        "score_delta": doc["score_delta"].as_f64().filter(|n| n.is_finite()),
+        "fix_queue_len": doc["fix_queue_len"].as_u64(),
+        "findings": findings,
+        "caps_applied": caps,
+        "caps_total": doc["caps_applied"].as_array().map(Vec::len),
+        "weakest_dimension": weakest,
+        "speakable": short_text(&doc["speakable"], 300),
+        "auditor_version": short_text(&doc["auditor_version"], 32),
+        "auditor_binary_sha256": short_text(&doc["auditor_binary_sha256"], 80),
+        "audited_head": short_text(&doc["head_sha"], 64),
+        "audited_dirty": doc["dirty_worktree"].as_bool(),
+        "generated_utc": generated_at(&doc["generated_at_epoch"]),
+        "report_modified_utc": modified_utc,
     })
 }
 
@@ -258,6 +335,36 @@ mod tests {
         let observed = observe(&path);
         assert_eq!(observed["status"], "observed");
         assert!(observed["report_modified_utc"].is_string());
+
+        // Prefer `.jankurai/hub-summary.json` when present.
+        let hub_path = report_dir.join("hub-summary.json");
+        std::fs::write(
+            &hub_path,
+            serde_json::to_vec(&json!({
+                "schema": "jankurai.evidence/v1",
+                "score": 94.0,
+                "raw_score": 94.0,
+                "decision": "pass",
+                "minimum_score": 91.0,
+                "score_delta": 2.0,
+                "weakest_dimension": {"name": "Security", "score": 88.0},
+                "fix_queue_len": 1,
+                "findings_by_severity": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
+                "caps_applied": [],
+                "head_sha": "abc123",
+                "dirty_worktree": false,
+                "auditor_version": "1.8.0",
+                "auditor_binary_sha256": "deadbeef",
+                "generated_at_epoch": 1792590948,
+                "speakable": "Passing at ninety four."
+            }))?,
+        )?;
+        let from_hub = observe_repo(directory.path());
+        assert_eq!(from_hub["status"], "observed");
+        assert_eq!(from_hub["source_artifact"], "hub-summary");
+        assert_eq!(from_hub["score"], json!(94.0));
+        assert_eq!(from_hub["weakest_dimension"], "Security");
+        assert_eq!(from_hub["speakable"], "Passing at ninety four.");
         Ok(())
     }
 }

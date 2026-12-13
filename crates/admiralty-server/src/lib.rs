@@ -5,6 +5,7 @@ pub mod embedded;
 mod embedded_input;
 pub mod fleet_brief;
 mod http_bytes;
+pub mod hub_feed;
 pub mod intake_configuration;
 pub mod legacy;
 pub mod model_selection;
@@ -61,8 +62,11 @@ struct AppState {
     config: ServerConfig,
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    hub_streams: Arc<Semaphore>,
     models: Option<admiralty_runtime::models::RegistryFile>,
     views: Arc<views::ViewsHub>,
+    hub_feed: Arc<hub_feed::HubFeed>,
+    harness: Option<Arc<admiralty_harness::Admiral>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     _shutdown_lifetime: tokio::sync::watch::Sender<bool>,
 }
@@ -1016,9 +1020,11 @@ pub fn app_with_harness_routes(
         harness,
         shutdown,
         views::ViewsHub::new(),
+        hub_feed::HubFeed::new(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn app_with_work_order_routes_and_shutdown(
     store: Store,
     config: ServerConfig,
@@ -1027,6 +1033,7 @@ fn app_with_work_order_routes_and_shutdown(
     harness: Option<Arc<admiralty_harness::Admiral>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     views: Arc<views::ViewsHub>,
+    hub_feed: Arc<hub_feed::HubFeed>,
 ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
     if config.simulated && (native_routes.is_some() || intake.is_some() || harness.is_some()) {
         return Err("demo mode cannot install native command or harness routes".into());
@@ -1062,8 +1069,11 @@ fn app_with_work_order_routes_and_shutdown(
         config,
         reads: Arc::new(Semaphore::new(8)),
         streams: Arc::new(Semaphore::new(MAX_EVENT_STREAMS)),
+        hub_streams: Arc::new(Semaphore::new(hub_feed::MAX_HUB_STREAMS)),
         models,
         views,
+        hub_feed,
+        harness: harness.clone(),
         shutdown: shutdown.subscribe(),
         _shutdown_lifetime: shutdown,
     };
@@ -1096,6 +1106,8 @@ fn app_with_work_order_routes_and_shutdown(
         .route("/v2/events", get(events_v2))
         .route("/v2/views", get(views::snapshot))
         .route("/v2/views/events", get(views::events))
+        .route("/hub/v1/snapshot", get(hub_feed::snapshot))
+        .route("/hub/v1/events", get(hub_feed::events))
         .route("/v2/{*path}", get(|| async { StatusCode::NOT_FOUND }))
         .route("/v1/legacy", get(legacy_snapshot))
         .route("/v1/legacy/detail", get(legacy_detail_snapshot))
@@ -1298,6 +1310,7 @@ pub async fn serve_with_harness(
     });
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let views = views::ViewsHub::new();
+    let hub_feed = hub_feed::HubFeed::new();
     let app = app_with_work_order_routes_and_shutdown(
         store,
         config,
@@ -1306,6 +1319,7 @@ pub async fn serve_with_harness(
         harness.clone(),
         shutdown_tx.clone(),
         views.clone(),
+        hub_feed.clone(),
     )?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let app = match chat_source {
@@ -1376,6 +1390,7 @@ pub async fn serve_with_harness(
     }
     let _ = summaries.await;
     views.shutdown().await?;
+    hub_feed.shutdown().await?;
     telemetry::emit_summary(SUMMARY_INTERVAL);
     admiralty_telemetry::event(admiralty_telemetry::Level::Info, "srv", "srv.stop")
         .field("listen", local.to_string())

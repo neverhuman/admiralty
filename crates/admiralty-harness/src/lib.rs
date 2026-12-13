@@ -18,6 +18,7 @@ pub mod executor;
 pub mod host_guard;
 pub mod merge_train;
 pub mod planner;
+pub mod portfolio;
 pub mod profile;
 pub mod pump;
 pub mod recovery;
@@ -48,8 +49,8 @@ pub use captain::{
 };
 pub use config::{
     HarnessConfig, HarnessConfigError, HostConfig, OverlapPolicy, PoolConfig,
-    ProjectApprovalSetting, ProjectCheckConfig, ProjectConfig, RolePolicyConfig, RolesConfig,
-    WorkerPermissionMode,
+    ProjectApprovalSetting, ProjectCheckConfig, ProjectConfig, ProjectForge, RolePolicyConfig,
+    RolesConfig, WorkerPermissionMode,
 };
 pub use decisions::{CaptainDecision, DecisionError, DecisionJobConfig};
 pub use delivery::{
@@ -61,6 +62,10 @@ pub use executor::{
 pub use host_guard::{HostGuard, HostProbe, HostTelemetry, MockHostProbe, SystemHostProbe};
 pub use merge_train::{MergeOutcome, MergeTrain, MergeTrainError};
 pub use planner::{PlannerConfig, PlannerError, PlannerOutcome, PlannerTargetRepo};
+pub use portfolio::{
+    BlockerGroup, CapacityWhatIfInput, CapacityWhatIfPreview, HypotheticalOrder, collapse_blockers,
+    preview_capacity_what_if,
+};
 pub use profile::{ExecutionProfile, ResourceProfile};
 pub use pump::{RunExitRecord, StoredEvent};
 pub use recovery::{

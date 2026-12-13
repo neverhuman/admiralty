@@ -238,6 +238,9 @@ pub enum HarnessQuery {
     },
     LatestEventSeq,
     SummaryCounts,
+    GetCommandReceipt {
+        command_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,6 +259,7 @@ pub enum HarnessQueryResult {
     Events(Vec<HarnessEventRow>),
     LatestEventSeq(DecimalU64),
     SummaryCounts(HarnessSummaryCounts),
+    CommandReceipt(Option<HarnessReceipt>),
 }
 
 pub(crate) fn initialize_in_transaction(tx: &Transaction<'_>) -> Result<()> {
@@ -1463,6 +1467,23 @@ pub(crate) fn query(conn: &Connection, query: &HarnessQuery) -> Result<HarnessQu
                 active_attempts: u32::try_from(active_attempts).unwrap_or(u32::MAX),
                 active_lanes: u32::try_from(active_lanes).unwrap_or(u32::MAX),
             }))
+        }
+        HarnessQuery::GetCommandReceipt { command_id } => {
+            let stored: Option<String> = conn
+                .query_row(
+                    "SELECT response_json FROM harness_commands WHERE command_id = ?1",
+                    params![command_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let receipt = match stored {
+                Some(raw) => {
+                    let parsed: HarnessReceipt = serde_json::from_str(&raw)?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            Ok(HarnessQueryResult::CommandReceipt(receipt))
         }
     }
 }

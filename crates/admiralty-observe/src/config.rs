@@ -12,6 +12,10 @@ pub struct ObserveConfig {
     pub interval_seconds: u64,
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
+    /// Optional private directory containing per-project `*.json` enrollment files
+    /// dynamically merged on every observation cycle without restarting the observer.
+    #[serde(default)]
+    pub projects_dir: Option<PathBuf>,
     #[serde(default)]
     pub nodes: Vec<NodeConfig>,
     pub coordination_dir: Option<PathBuf>,
@@ -36,6 +40,15 @@ pub struct ProjectConfig {
     pub id: String,
     pub name: String,
     pub repository: PathBuf,
+    /// Optional spoken display phrase for voice / Hub consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
+    /// Optional aliases for entity resolution in the Jarvis Hub.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Optional forge slug (`owner/repo`) for cross-source Hub entity correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<String>,
     /// Trusted operator-selected adapter kind and source paths. No shell code.
     pub tracker: Value,
     pub manager_screen: Option<String>,
@@ -130,6 +143,7 @@ impl ObserveConfig {
         let mut projects = BTreeSet::new();
         let mut nodes = BTreeSet::new();
         for path in [
+            &self.projects_dir,
             &self.coordination_dir,
             &self.rollout_manifest,
             &self.rollout_lanes_file,
@@ -184,6 +198,19 @@ impl ObserveConfig {
             {
                 return Err("project observation paths or manager identity are invalid".into());
             }
+            if p.say
+                .as_ref()
+                .is_some_and(|s| s.len() > 128 || s.chars().any(char::is_control))
+                || p.aliases.len() > 16
+                || p.aliases
+                    .iter()
+                    .any(|a| a.is_empty() || a.len() > 128 || a.chars().any(char::is_control))
+                || p.forge.as_ref().is_some_and(|f| {
+                    f.is_empty() || f.len() > 160 || f.chars().any(char::is_control)
+                })
+            {
+                return Err("project hub metadata (say/aliases/forge) is invalid".into());
+            }
         }
         for n in &self.nodes {
             if !id(&n.id) || !nodes.insert(&n.id) || !matches!(n.os.as_str(), "linux" | "macos") {
@@ -207,6 +234,54 @@ impl ObserveConfig {
             }
         }
         Ok(())
+    }
+    /// Merges any valid `*.json` project enrollment files from `projects_dir`
+    /// onto this config for the current observation cycle (never fails the cycle
+    /// if an individual dynamic file is malformed or disappears mid-scan).
+    pub fn with_dynamic_projects(&self) -> Self {
+        let Some(dir) = &self.projects_dir else {
+            return self.clone();
+        };
+        if validate_private(dir, true).is_err() {
+            return self.clone();
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return self.clone();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+
+        let mut merged = self.clone();
+        let mut seen: std::collections::BTreeSet<String> =
+            merged.projects.iter().map(|p| p.id.clone()).collect();
+        for path in paths {
+            if merged.projects.len() >= 64 {
+                break;
+            }
+            if validate_private(&path, false).is_err() {
+                continue;
+            }
+            let Ok(val) = crate::io::read_json(&path, 64 * 1024) else {
+                continue;
+            };
+            let Ok(project) = serde_json::from_value::<ProjectConfig>(val) else {
+                continue;
+            };
+            if seen.contains(&project.id) {
+                continue;
+            }
+            let mut probe = merged.clone();
+            probe.projects.push(project.clone());
+            if probe.validate().is_ok() {
+                seen.insert(project.id.clone());
+                merged.projects.push(project);
+            }
+        }
+        merged
     }
 }
 
