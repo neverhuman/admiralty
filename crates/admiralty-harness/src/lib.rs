@@ -28,7 +28,7 @@ pub mod worker_tokens;
 
 pub use admiral::{
     Admiral, AdmiralError, AdmiralForge, AdmiralOptions, AdmiralTickReport,
-    project_config_to_captain_context,
+    ShadowOrderReadinessDiff, ShadowReadinessComparison, project_config_to_captain_context,
 };
 pub use authority::{
     DecisionLedger, TrustedLocalLifecycleAuthority, install_trusted_local_authorities,

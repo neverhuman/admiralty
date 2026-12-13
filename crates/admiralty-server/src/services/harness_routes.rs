@@ -171,7 +171,10 @@ fn api_error(status: StatusCode, message: impl ToString) -> Response {
 fn map_store_error(err: StoreError) -> Response {
     match err {
         StoreError::Invalid(msg) => {
-            if msg.contains("reused with different payload") || msg.contains("stale ") {
+            if msg.contains("reused with different payload")
+                || msg.contains("stale ")
+                || msg.contains("harness invariant constraint violated")
+            {
                 api_error(StatusCode::CONFLICT, msg)
             } else if msg.contains("unknown harness order") || msg.contains("not found") {
                 api_error(StatusCode::NOT_FOUND, msg)
@@ -423,34 +426,21 @@ fn check_subject_digest(
     )))
 }
 
-fn record_command_origin(
-    admiral: &Admiral,
-    command_id: &str,
+fn wrap_with_origin(
+    command: HarnessCommand,
     order_id: &str,
     action: &str,
-    origin: Option<&CommandOrigin>,
-    now_utc: &str,
-) {
-    let Some(origin) = origin else {
-        return;
-    };
-    let payload_json = serde_json::json!({
-        "action": action,
-        "command_id": command_id,
-        "origin": origin,
-    })
-    .to_string();
-    let _ = admiral.store().harness(HarnessCommandEnvelope {
-        command_id: format!("origin:{command_id}"),
-        observed_utc: now_utc.to_owned(),
-        command: HarnessCommand::RecordDecision {
-            decision_id: format!("origin-{command_id}"),
+    origin: Option<CommandOrigin>,
+) -> HarnessCommand {
+    match origin {
+        Some(origin) => HarnessCommand::CommitWithOrigin {
+            action: action.to_owned(),
             order_id: order_id.to_owned(),
-            task_id: None,
-            decision_kind: "command_origin".into(),
-            payload_json,
+            origin,
+            inner: Box::new(command),
         },
-    });
+        None => command,
+    }
 }
 
 async fn create_order(
@@ -461,23 +451,17 @@ async fn create_order(
     let receipt = tokio::task::spawn_blocking(move || {
         let now = admiral.clock().now_utc().to_rfc3339();
         let order_id = body.spec.order_id.clone();
-        let cmd_id = body.command_id.clone();
-        let origin = body.origin.clone();
+        let command = wrap_with_origin(
+            HarnessCommand::CreateOrder { spec: body.spec },
+            &order_id,
+            "create_order",
+            body.origin,
+        );
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
-            observed_utc: now.clone(),
-            command: HarnessCommand::CreateOrder { spec: body.spec },
+            observed_utc: now,
+            command,
         })?;
-        if !receipt.duplicate {
-            record_command_origin(
-                &admiral,
-                &cmd_id,
-                &order_id,
-                "create_order",
-                origin.as_ref(),
-                &now,
-            );
-        }
         Ok::<_, StoreError>(receipt)
     })
     .await
@@ -568,23 +552,17 @@ async fn create_order_from_text(
             requested_planner_profile: None,
             requested_worker_profile: None,
         };
-        let cmd_id = body.command_id.clone();
-        let origin = body.origin.clone();
+        let command = wrap_with_origin(
+            HarnessCommand::CreateOrder { spec },
+            &order_id,
+            "create_order_from_text",
+            body.origin,
+        );
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
-            observed_utc: now.clone(),
-            command: HarnessCommand::CreateOrder { spec },
+            observed_utc: now,
+            command,
         })?;
-        if !receipt.duplicate {
-            record_command_origin(
-                &admiral,
-                &cmd_id,
-                &order_id,
-                "create_order_from_text",
-                origin.as_ref(),
-                &now,
-            );
-        }
         Ok::<_, StoreError>((receipt, order_id))
     })
     .await
@@ -721,6 +699,7 @@ async fn transition_order_endpoint(
 ) -> Result<Response, Response> {
     let admiral = Arc::clone(&state.admiral);
     let oid = order_id.clone();
+    let cancelling = matches!(event, HarnessOrderEvent::Cancel);
     let (receipt, observed_state) = tokio::task::spawn_blocking(move || {
         let Some(order) = admiral
             .query_order(&oid)
@@ -731,27 +710,24 @@ async fn transition_order_endpoint(
         check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let expected_rev = body.expected_revision.unwrap_or(order.revision);
         let now = admiral.clock().now_utc().to_rfc3339();
-        let cmd_id = body.command_id.clone();
-        let origin = body.origin.clone();
-        let receipt = admiral.store().harness(HarnessCommandEnvelope {
-            command_id: body.command_id,
-            observed_utc: now.clone(),
-            command: HarnessCommand::TransitionOrder {
+        let command = wrap_with_origin(
+            HarnessCommand::TransitionOrder {
                 order_id: oid.clone(),
                 expected_revision: expected_rev,
                 expected_captain_epoch: order.captain_epoch,
                 event,
             },
+            &oid,
+            "transition_order",
+            body.origin,
+        );
+        let receipt = admiral.store().harness(HarnessCommandEnvelope {
+            command_id: body.command_id,
+            observed_utc: now,
+            command,
         })?;
-        if !receipt.duplicate {
-            record_command_origin(
-                &admiral,
-                &cmd_id,
-                &oid,
-                "transition_order",
-                origin.as_ref(),
-                &now,
-            );
+        if !receipt.duplicate && cancelling {
+            stop_cancelled_runs(&admiral, &oid);
         }
         let updated_state = admiral
             .query_order(&oid)
@@ -803,34 +779,28 @@ async fn approve_order(
             .build_captain_runner()
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         let now = admiral.clock().now_utc().to_rfc3339();
-        let cmd_id = body.command_id.clone();
-        let origin = body.origin.clone();
-        let receipt = admiral.store().harness(HarnessCommandEnvelope {
-            command_id: body.command_id,
-            observed_utc: now.clone(),
-            command: HarnessCommand::ApprovePlan {
+        let command = wrap_with_origin(
+            HarnessCommand::ApprovePlan {
                 order_id: oid.clone(),
                 plan_revision,
                 expected_revision: expected_rev,
                 expected_captain_epoch: order.captain_epoch,
             },
+            &oid,
+            "approve_plan",
+            body.origin,
+        );
+        let receipt = admiral.store().harness(HarnessCommandEnvelope {
+            command_id: body.command_id,
+            observed_utc: now,
+            command,
         })?;
-        // Submit the plan's tasks only after `ApprovePlan` passes CAS
-        // (`expected_revision` / `captain_epoch`), state, and idempotency checks.
-        if !receipt.duplicate {
-            if order.state == HarnessOrderState::PlanReview {
-                captain
-                    .submit_plan_tasks(&oid, plan_revision)
-                    .map_err(|e| StoreError::Invalid(e.to_string()))?;
-            }
-            record_command_origin(
-                &admiral,
-                &cmd_id,
-                &oid,
-                "approve_plan",
-                origin.as_ref(),
-                &now,
-            );
+        // Submit the plan's tasks only after `ApprovePlan` (+ atomic provenance)
+        // passes CAS (`expected_revision` / `captain_epoch`), state, and idempotency checks.
+        if !receipt.duplicate && order.state == HarnessOrderState::PlanReview {
+            captain
+                .submit_plan_tasks(&oid, plan_revision)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
         }
         let updated_state = admiral
             .query_order(&oid)
@@ -882,32 +852,29 @@ async fn resume_order(
     transition_order_endpoint(state, id, body, event, true).await
 }
 
-async fn cancel_order(
-    State(state): State<HarnessRouteState>,
-    RoutePath(id): RoutePath<String>,
-    Json(body): Json<HarnessOrderCommandRequest>,
-) -> Result<Response, Response> {
+fn stop_cancelled_runs(admiral: &Admiral, id: &str) {
     // Also request graceful stop of any active runs belonging to this order.
-    let active_attempts = match state
-        .admiral
-        .store()
-        .harness_query(HarnessQuery::ListAttempts {
-            order_id: id.clone(),
-            task_id: None,
-        }) {
+    let active_attempts = match admiral.store().harness_query(HarnessQuery::ListAttempts {
+        order_id: id.to_owned(),
+        task_id: None,
+    }) {
         Ok(HarnessQueryResult::Attempts(list)) => list,
         _ => Vec::new(),
     };
     for att in active_attempts {
         if att.state.is_active() {
             let run_id = att.attempt_id.as_str().to_owned();
-            state.admiral.worker_tokens().revoke_run(&run_id);
-            let _ = state
-                .admiral
-                .executor()
-                .stop(&run_id, Duration::from_secs(2));
+            admiral.worker_tokens().revoke_run(&run_id);
+            let _ = admiral.executor().stop(&run_id, Duration::from_secs(2));
         }
     }
+}
+
+async fn cancel_order(
+    State(state): State<HarnessRouteState>,
+    RoutePath(id): RoutePath<String>,
+    Json(body): Json<HarnessOrderCommandRequest>,
+) -> Result<Response, Response> {
     let admiral_for_lanes = Arc::clone(&state.admiral);
     let oid_for_lanes = id.clone();
     let res = transition_order_endpoint(state, id, body, HarnessOrderEvent::Cancel, false).await?;
@@ -964,6 +931,23 @@ async fn note_order(
             return Err(StoreError::Invalid(format!("unknown harness order {id}")));
         };
         check_subject_digest(&admiral, &order, body.origin.as_ref())?;
+        if let Some(expected_rev) = body.expected_revision
+            && order.revision != expected_rev
+            && !matches!(
+                admiral
+                    .store()
+                    .harness_query(HarnessQuery::GetCommandReceipt {
+                        command_id: body.command_id.clone(),
+                    })?,
+                HarnessQueryResult::CommandReceipt(Some(_))
+            )
+        {
+            return Err(StoreError::Invalid(format!(
+                "stale order CAS for {id}: expected rev={}, current rev={}",
+                expected_rev.get(),
+                order.revision.get()
+            )));
+        }
         let now = admiral.clock().now_utc().to_rfc3339();
         let payload_json = serde_json::json!({
             "author": "operator",
@@ -1006,23 +990,14 @@ async fn land_order(
         };
         check_subject_digest(&admiral, &order, body.origin.as_ref())?;
         let now = admiral.clock().now_utc().to_rfc3339();
-        let decision_id = format!("land-{}", body.command_id);
-        let payload_json = serde_json::json!({
-            "requested_by": "operator",
-            "reason": body.reason.unwrap_or_else(|| "operator requested landing".into()),
-            "order_state_at_request": order.state.as_str(),
-            "origin": body.origin,
-        })
-        .to_string();
         let receipt = admiral.store().harness(HarnessCommandEnvelope {
             command_id: body.command_id,
             observed_utc: now,
-            command: HarnessCommand::RecordDecision {
-                decision_id,
+            command: HarnessCommand::RequestLanding {
                 order_id: oid.clone(),
-                task_id: None,
-                decision_kind: "land_requested".into(),
-                payload_json,
+                expected_revision: body.expected_revision.unwrap_or(order.revision),
+                reason: body.reason,
+                origin: body.origin,
             },
         })?;
         Ok((receipt, Some(order.state.as_str().to_owned())))
@@ -1754,4 +1729,26 @@ async fn worker_dependency_handoff_get(
         "dependency_task_id": dep_task_id.as_str(),
         "handoff": handoff,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bounded_origin_decision_id_fits_store_limit_for_max_length_command_id() {
+        let max_cmd = "a".repeat(128);
+        let origin_dec = admiralty_store::harness::bounded_origin_decision_id(&max_cmd);
+        assert!(
+            origin_dec.len() <= 128,
+            "origin decision_id must fit <= 128"
+        );
+        assert!(origin_dec.starts_with("origin-"));
+        assert_eq!(
+            admiralty_store::harness::bounded_origin_decision_id(&max_cmd),
+            origin_dec
+        );
+        assert_ne!(
+            admiralty_store::harness::bounded_origin_decision_id(&max_cmd),
+            admiralty_store::harness::bounded_origin_decision_id(&"b".repeat(128))
+        );
+    }
 }

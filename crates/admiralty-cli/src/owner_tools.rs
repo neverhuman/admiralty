@@ -307,6 +307,12 @@ fn validate_call(call: &OwnerToolCall) -> io::Result<&'static ToolSpec> {
             return Err(invalid(format!("missing required argument '{req}'")));
         }
     }
+    if spec.required.contains(&"expected_revision") {
+        serde_json::from_value::<admiralty_core::interfaces::DecimalU64>(
+            args["expected_revision"].clone(),
+        )
+        .map_err(|_| invalid("expected_revision must be a canonical decimal u64 string"))?;
+    }
     for key in args.keys() {
         if !spec.required.contains(&key.as_str()) && !spec.optional.contains(&key.as_str()) {
             return Err(invalid(format!("unknown tool argument '{key}'")));
@@ -791,6 +797,32 @@ impl OwnerToolsArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_mutations_require_a_canonical_revision_before_io() {
+        for spec in OWNER_TOOLS
+            .iter()
+            .filter(|spec| spec.required.contains(&"expected_revision"))
+        {
+            let mut call = OwnerToolCall {
+                name: spec.name.into(),
+                arguments: json!({"command_id": "cmd", "order_id": "ord"}),
+            };
+            assert!(validate_call(&call).is_err());
+            for bad in [
+                Value::Null,
+                json!(1),
+                json!(""),
+                json!("01"),
+                json!("18446744073709551616"),
+            ] {
+                call.arguments["expected_revision"] = bad;
+                assert!(validate_call(&call).is_err(), "{}", spec.name);
+            }
+            call.arguments["expected_revision"] = json!("1");
+            assert!(validate_call(&call).is_ok(), "{}", spec.name);
+        }
+    }
 
     #[test]
     fn owner_catalog_is_disjoint_from_worker_tools_and_supports_latest_mcp() {

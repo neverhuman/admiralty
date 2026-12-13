@@ -1087,6 +1087,7 @@ fn build_admiral_fixture(
 
 fn register_running_order_with_plan(
     store: &Store,
+    admiral: &Admiral,
     proj: &ProjectId,
     base_commit: &str,
     order_id: &str,
@@ -1185,6 +1186,10 @@ fn register_running_order_with_plan(
             },
         },
     })?;
+    admiral
+        .build_captain_runner()?
+        .submit_plan_tasks(order_id, 1)
+        .map_err(|e| BenchError::Invalid(e.to_string()))?;
     Ok(())
 }
 
@@ -1220,10 +1225,10 @@ fn scenario_f7_cross_captain_overlap(fake_agent_bin: &Path) -> Result<ScenarioOu
         build_admiral_fixture(tmp.path(), fake_agent_bin, OverlapPolicy::Serialize)?;
 
     let t1 = clock.now_utc().to_rfc3339();
-    register_running_order_with_plan(&store, &proj, &head, "ord-f7-a", "src/a.txt", &t1)?;
+    register_running_order_with_plan(&store, &admiral, &proj, &head, "ord-f7-a", "src/a.txt", &t1)?;
     clock.advance(Duration::from_secs(5));
     let t2 = clock.now_utc().to_rfc3339();
-    register_running_order_with_plan(&store, &proj, &head, "ord-f7-b", "src/a.txt", &t2)?;
+    register_running_order_with_plan(&store, &admiral, &proj, &head, "ord-f7-b", "src/a.txt", &t2)?;
 
     let tick = admiral.schedule_tick()?;
     let detected = !tick.overlaps.is_empty();
@@ -1246,7 +1251,7 @@ fn scenario_f8_pool_backoff(fake_agent_bin: &Path) -> Result<ScenarioOutcome, Be
     let (store, admiral, clock, proj, head) =
         build_admiral_fixture(tmp.path(), fake_agent_bin, OverlapPolicy::Warn)?;
     let now = clock.now_utc().to_rfc3339();
-    register_running_order_with_plan(&store, &proj, &head, "ord-f8", "src/a.txt", &now)?;
+    register_running_order_with_plan(&store, &admiral, &proj, &head, "ord-f8", "src/a.txt", &now)?;
 
     let pool_row = admiral.record_pool_outage("fake-pool", "quota exhausted")?;
     let tick_backed_off = admiral.schedule_tick()?;

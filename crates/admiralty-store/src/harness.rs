@@ -164,12 +164,27 @@ pub enum HarnessCommand {
         failure_count: u32,
         last_reason: Option<String>,
     },
+    RequestLanding {
+        order_id: String,
+        expected_revision: DecimalU64,
+        reason: Option<String>,
+        origin: Option<admiralty_core::harness::CommandOrigin>,
+    },
     RecordDecision {
         decision_id: String,
         order_id: String,
         task_id: Option<TaskId>,
         decision_kind: String,
         payload_json: String,
+    },
+    /// Executes an inner harness command and records its `command_origin`
+    /// provenance decision inside the same SQLite transaction so both commit
+    /// or roll back atomically.
+    CommitWithOrigin {
+        action: String,
+        order_id: String,
+        origin: admiralty_core::harness::CommandOrigin,
+        inner: Box<HarnessCommand>,
     },
 }
 
@@ -347,6 +362,52 @@ fn map_constraint_error(error: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(error)
 }
 
+/// Deterministic bounded `decision_id` (`<= 39` bytes) for `command_origin`
+/// provenance records derived from any valid 1..=128-byte `command_id`.
+pub fn bounded_origin_decision_id(command_id: &str) -> String {
+    let digest =
+        content_digest(&command_id).unwrap_or_else(|_| format!("sha256:{:032x}", command_id.len()));
+    let hex_part = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    let suffix: String = hex_part
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .take(32)
+        .collect();
+    format!("origin-{suffix}")
+}
+
+fn record_decision(
+    tx: &Transaction<'_>,
+    decision_id: &str,
+    order_id: &str,
+    task_id: Option<&TaskId>,
+    decision_kind: &str,
+    payload_json: &str,
+    now: &str,
+) -> Result<(u64, serde_json::Value)> {
+    tx.execute(
+        "INSERT INTO harness_decisions(decision_id, order_id, task_id, kind, payload_json, decided_utc)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            decision_id,
+            order_id,
+            task_id.map(TaskId::as_str),
+            decision_kind,
+            payload_json,
+            now,
+        ],
+    )
+    .map_err(map_constraint_error)?;
+    let detail = serde_json::json!({
+        "decision_id": decision_id,
+        "order_id": order_id,
+        "task_id": task_id.map(TaskId::as_str),
+        "decision_kind": decision_kind,
+    });
+    let seq = append_harness_event(tx, Some(order_id), "decision_recorded", &detail, now)?;
+    Ok((seq, detail))
+}
+
 pub(crate) fn apply_in_transaction(
     tx: &Transaction<'_>,
     envelope: &HarnessCommandEnvelope,
@@ -378,7 +439,34 @@ pub(crate) fn apply_in_transaction(
     }
 
     let now = &envelope.observed_utc;
-    let (event_seq, detail_value) = match &envelope.command {
+    let (event_seq, detail_value) =
+        apply_command_tx(tx, &envelope.command_id, &envelope.command, now)?;
+
+    let receipt = HarnessReceipt {
+        command_id: envelope.command_id.clone(),
+        request_digest: request_digest.clone(),
+        duplicate: false,
+        event_seq: DecimalU64::new(event_seq),
+        detail_json: serde_json::to_string(&detail_value)?,
+    };
+    let response_json = serde_json::to_string(&receipt)?;
+    tx.execute(
+        "INSERT INTO harness_commands(command_id, request_digest, response_json, recorded_utc)
+         VALUES(?1, ?2, ?3, ?4)",
+        params![&envelope.command_id, &request_digest, response_json, now],
+    )?;
+    Ok(receipt)
+}
+
+fn apply_command_tx(
+    tx: &Transaction<'_>,
+    command_id: &str,
+    command: &HarnessCommand,
+    now_str: &str,
+) -> Result<(u64, serde_json::Value)> {
+    let now_owned = now_str.to_owned();
+    let now = &now_owned;
+    let (event_seq, detail_value) = match command {
         HarnessCommand::RegisterProject {
             project_id,
             repo_path,
@@ -965,51 +1053,91 @@ pub(crate) fn apply_in_transaction(
             let seq = append_harness_event(tx, None, "pool_backoff_updated", &detail, now)?;
             (seq, detail)
         }
+        HarnessCommand::RequestLanding {
+            order_id,
+            expected_revision,
+            reason,
+            origin,
+        } => {
+            // Receipt replay is handled before the state check, under the same transaction.
+            let order = load_order_tx(tx, order_id)?;
+            if order.revision != *expected_revision {
+                return Err(StoreError::Invalid(format!(
+                    "stale order CAS for {order_id}: expected rev={}, current rev={}",
+                    expected_revision.get(),
+                    order.revision.get()
+                )));
+            }
+            if order.state != HarnessOrderState::Delivering {
+                return Err(StoreError::Invalid(format!(
+                    "illegal harness state transition for {order_id}: land from {}",
+                    order.state
+                )));
+            }
+            let payload_json = serde_json::json!({
+                "requested_by": "operator",
+                "reason": reason.as_deref().unwrap_or("operator requested landing"),
+                "order_state_at_request": order.state.as_str(),
+                "origin": origin,
+            })
+            .to_string();
+            record_decision(
+                tx,
+                &format!("land-{command_id}"),
+                order_id,
+                None,
+                "land_requested",
+                &payload_json,
+                now,
+            )?
+        }
         HarnessCommand::RecordDecision {
             decision_id,
             order_id,
             task_id,
             decision_kind,
             payload_json,
+        } => record_decision(
+            tx,
+            decision_id,
+            order_id,
+            task_id.as_ref(),
+            decision_kind,
+            payload_json,
+            now,
+        )?,
+        HarnessCommand::CommitWithOrigin {
+            action,
+            order_id,
+            origin,
+            inner,
         } => {
-            tx.execute(
-                "INSERT INTO harness_decisions(decision_id, order_id, task_id, kind, payload_json, decided_utc)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    decision_id,
-                    order_id,
-                    task_id.as_ref().map(TaskId::as_str),
-                    decision_kind,
-                    payload_json,
-                    now,
-                ],
-            )
-            .map_err(map_constraint_error)?;
-            let detail = serde_json::json!({
-                "decision_id": decision_id,
-                "order_id": order_id,
-                "task_id": task_id.as_ref().map(TaskId::as_str),
-                "decision_kind": decision_kind,
-            });
-            let seq = append_harness_event(tx, Some(order_id), "decision_recorded", &detail, now)?;
-            (seq, detail)
+            if matches!(inner.as_ref(), HarnessCommand::CommitWithOrigin { .. }) {
+                return Err(StoreError::Invalid(
+                    "nested CommitWithOrigin is not allowed".into(),
+                ));
+            }
+            let (primary_seq, primary_detail) = apply_command_tx(tx, command_id, inner, now)?;
+            let origin_decision_id = bounded_origin_decision_id(command_id);
+            let payload_json = serde_json::json!({
+                "action": action,
+                "command_id": command_id,
+                "origin": origin,
+            })
+            .to_string();
+            let _ = record_decision(
+                tx,
+                &origin_decision_id,
+                order_id,
+                None,
+                "command_origin",
+                &payload_json,
+                now,
+            )?;
+            (primary_seq, primary_detail)
         }
     };
-
-    let receipt = HarnessReceipt {
-        command_id: envelope.command_id.clone(),
-        request_digest: request_digest.clone(),
-        duplicate: false,
-        event_seq: DecimalU64::new(event_seq),
-        detail_json: serde_json::to_string(&detail_value)?,
-    };
-    let response_json = serde_json::to_string(&receipt)?;
-    tx.execute(
-        "INSERT INTO harness_commands(command_id, request_digest, response_json, recorded_utc)
-         VALUES(?1, ?2, ?3, ?4)",
-        params![&envelope.command_id, &request_digest, response_json, now],
-    )?;
-    Ok(receipt)
+    Ok((event_seq, detail_value))
 }
 
 pub(crate) fn query(conn: &Connection, query: &HarnessQuery) -> Result<HarnessQueryResult> {
