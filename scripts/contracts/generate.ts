@@ -60,6 +60,9 @@ const specifications: ReadonlyArray<readonly [stem: string, title: string]> = [
   ['harness-attempt-verdict', 'HarnessAttemptVerdict'],
   ['harness-worker-handoff', 'HarnessWorkerHandoff'],
   ['harness-summary', 'HarnessSummary'],
+  ['hub-feed-leaf', 'FeedLeaf'],
+  ['hub-feed-delta', 'FeedDelta'],
+  ['hub-feed-snapshot', 'FeedSnapshot'],
 ];
 const check = process.argv.length === 3 && process.argv[2] === '--check';
 if (process.argv.length > 2 && !check) {

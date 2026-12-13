@@ -44,6 +44,7 @@ pub mod git_health;
 pub mod git_metrics;
 pub mod governor;
 pub mod harness;
+pub mod hub_feed;
 pub mod import;
 pub mod intake;
 pub mod interface_compatibility;

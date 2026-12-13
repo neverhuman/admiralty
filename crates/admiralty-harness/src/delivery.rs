@@ -2,6 +2,7 @@
 //! superseding branch creation on base drift (NEVER force-pushing), and
 //! lost-response reconciliation (**I7**, **I8**).
 
+use crate::config::ProjectForge;
 use admiralty_core::{
     CheckSpec, ProjectId,
     harness::{HarnessCheckResult, HarnessDeliverMode, HarnessLaneKind, HarnessOrderSpec},
@@ -108,6 +109,7 @@ impl ProjectGate {
 pub struct DeliveryTargetConfig {
     pub project_id: ProjectId,
     pub repo_path: PathBuf,
+    pub forge: ProjectForge,
     pub repository_slug: String,
     pub remote_name: String,
     pub base_ref: String,
@@ -245,6 +247,11 @@ pub fn deliver_order_target<F: Forge>(
                 })
             }
             HarnessDeliverMode::PullRequest => {
+                if target.forge == ProjectForge::Jeryu {
+                    return Err(DeliveryError::Forge(
+                        "PullRequest delivery via GitHub CLI is not supported for ProjectForge::Jeryu; use BranchOnly or LocalFastForward".into(),
+                    ));
+                }
                 let forge = forge.ok_or_else(|| {
                     DeliveryError::Invalid("PullRequest delivery requires a Forge instance".into())
                 })?;

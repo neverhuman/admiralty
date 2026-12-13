@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "admiralty-audit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-audit",
  "admiralty-core",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "jiff-tzdb",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-fleetops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-runtime",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-integration-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-qualify",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-observe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-telemetry",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-qualify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-round16-qualification"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-qualify",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "clap",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-harness",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-runtime",
@@ -222,14 +222,14 @@ dependencies = [
 
 [[package]]
 name = "admiralty-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "admiralty-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "admiralty-core",
  "admiralty-harness",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "admiralty-xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",

@@ -330,18 +330,25 @@ impl WorktreeManager {
         trailers: &[(String, String)],
         snapshot_exclude: &[String],
     ) -> Result<SnapshotResult, WorktreeError> {
-        let status = self.run_git(&lane.worktree_path, &["status", "--porcelain=v1", "-z"])?;
+        let status_bytes = self.run_git_raw(
+            &lane.worktree_path,
+            &["status", "--porcelain=v1", "-z", "-uall"],
+        )?;
         let mut committed = false;
-        if !status.is_empty() {
-            let mut add_args: Vec<String> =
-                vec!["add".into(), "-A".into(), "--".into(), ".".into()];
-            for glob in snapshot_exclude {
-                if !glob.is_empty() && !glob.contains('\0') {
-                    add_args.push(format!(":(exclude){glob}"));
+        let paths_to_stage = filter_porcelain_paths(&status_bytes, snapshot_exclude);
+        if !paths_to_stage.is_empty() {
+            // Stage explicitly enumerated paths in bounded batches so `snapshot_exclude`
+            // entries matching `.gitignore`d directories never fail `git add :(exclude)`.
+            for chunk in paths_to_stage.chunks(256) {
+                let mut add_args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+                add_args.push("add");
+                add_args.push("-A");
+                add_args.push("--");
+                for path in chunk {
+                    add_args.push(path.as_str());
                 }
+                self.run_git(&lane.worktree_path, &add_args)?;
             }
-            let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
-            self.run_git(&lane.worktree_path, &add_refs)?;
 
             // Only commit if something is actually staged after excludes.
             let staged = self.run_git(
@@ -1029,4 +1036,104 @@ fn find_live_cwd_occupant(lane_path: &Path) -> Option<u32> {
 #[cfg(not(target_os = "linux"))]
 fn find_live_cwd_occupant(_lane_path: &Path) -> Option<u32> {
     None
+}
+
+/// Parses `git status --porcelain=v1 -z` bytes and drops paths matched by `excludes`.
+fn filter_porcelain_paths(status_bytes: &[u8], excludes: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut parts = status_bytes.split(|&b| b == 0).peekable();
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path_str = String::from_utf8_lossy(&entry[3..]).into_owned();
+        let is_rename_or_copy = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+        let orig_path = if is_rename_or_copy {
+            parts
+                .next()
+                .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        } else {
+            None
+        };
+        if !path_str.is_empty() && !matches_any_exclude(&path_str, excludes) {
+            paths.push(path_str);
+        }
+        if let Some(orig) = orig_path
+            && !orig.is_empty()
+            && !matches_any_exclude(&orig, excludes)
+        {
+            paths.push(orig);
+        }
+    }
+    paths
+}
+
+fn matches_any_exclude(path: &str, excludes: &[String]) -> bool {
+    let norm = path.trim_start_matches("./");
+    excludes.iter().any(|raw| {
+        let pat = raw.trim().trim_start_matches("./");
+        if pat.is_empty() || pat.contains('\0') {
+            return false;
+        }
+        if let Some(dir) = pat.strip_suffix('/') {
+            return norm == dir || norm.starts_with(&format!("{dir}/"));
+        }
+        if let Some(suffix) = pat.strip_prefix("**/") {
+            return simple_glob_match(suffix, norm)
+                || norm.split('/').enumerate().any(|(idx, _)| {
+                    simple_glob_match(
+                        suffix,
+                        &norm.split('/').skip(idx).collect::<Vec<_>>().join("/"),
+                    )
+                });
+        }
+        simple_glob_match(pat, norm)
+            || (!pat.contains('*') && !pat.contains('?') && norm.starts_with(&format!("{pat}/")))
+    })
+}
+
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod snapshot_filter_tests {
+    use super::*;
+
+    #[test]
+    fn excludes_directories_and_globs_without_dropping_other_files() {
+        let raw = b"?? src/lib.rs\0?? target/debug/app\0 M Cargo.toml\0?? notes.log\0";
+        let kept = filter_porcelain_paths(
+            raw,
+            &["target/".into(), "*.log".into(), "node_modules/".into()],
+        );
+        assert_eq!(kept, vec!["src/lib.rs", "Cargo.toml"]);
+    }
 }

@@ -124,6 +124,24 @@ pub struct HarnessProjectsResponse {
     pub projects: Vec<HarnessProjectEntry>,
 }
 
+/// Optional voice/client provenance attached to owner harness commands.
+/// Evidence only — never grants authority on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandOrigin {
+    /// Origin channel (`isr-voice` | `isr-typed` | `console` | `cli`).
+    pub channel: String,
+    /// Optional opaque caller-side event reference (e.g., ISR tape sequence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Optional SHA-256 digest of the cited utterance/event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Optional digest of the feed/attention item the owner was told about ("approve only what you heard").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_digest: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessRegisterProjectRequest {
@@ -132,6 +150,8 @@ pub struct HarnessRegisterProjectRequest {
     pub repo_path: String,
     pub base_ref: String,
     pub max_active_lanes: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CommandOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -159,6 +179,23 @@ pub struct HarnessOrdersListResponse {
 pub struct HarnessCreateOrderRequest {
     pub command_id: String,
     pub spec: HarnessOrderSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CommandOrigin>,
+}
+
+/// Voice/text order draft request: server fills budget/base_ref/deliver from project config
+/// and forces `HarnessApprovalMode::Review` (never `Auto`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessCreateOrderFromTextRequest {
+    pub command_id: String,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub request_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CommandOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -169,6 +206,8 @@ pub struct HarnessOrderCommandRequest {
     pub plan_revision: Option<u32>,
     pub reason: Option<String>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CommandOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -177,6 +216,8 @@ pub struct HarnessTaskRetryRequest {
     pub command_id: String,
     pub order_id: String,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CommandOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
