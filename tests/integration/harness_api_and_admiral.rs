@@ -1162,3 +1162,170 @@ async fn scoped_mcp_worker_tools_and_post_exit_token_revocation() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn approve_order_enforces_expected_revision_before_submitting_tasks() {
+    let tmp = TempDir::new().expect("tmp");
+    let (store, admiral, _, clock, _, _) = build_test_harness(&tmp, OverlapPolicy::Warn);
+    let router = app_with_harness_routes(
+        store.clone(),
+        server_config(),
+        None,
+        None,
+        Some(Arc::clone(&admiral)),
+    )
+    .expect("router");
+
+    let oid = "wo-approve-cas";
+    let now = clock.now_utc().to_rfc3339();
+    store
+        .harness(HarnessCommandEnvelope {
+            command_id: "seed-create-cas".into(),
+            observed_utc: now.clone(),
+            command: HarnessCommand::CreateOrder {
+                spec: order_spec(oid, "alpha"),
+            },
+        })
+        .expect("create");
+    store
+        .harness(HarnessCommandEnvelope {
+            command_id: "seed-plan-start-cas".into(),
+            observed_utc: now.clone(),
+            command: HarnessCommand::TransitionOrder {
+                order_id: oid.into(),
+                expected_revision: DecimalU64::new(1),
+                expected_captain_epoch: DecimalU64::new(1),
+                event: HarnessOrderEvent::StartPlanning,
+            },
+        })
+        .expect("start planning");
+    store
+        .harness(HarnessCommandEnvelope {
+            command_id: "seed-plan-rec-cas".into(),
+            observed_utc: now.clone(),
+            command: HarnessCommand::RecordPlan {
+                proposal: plan_proposal(oid, "alpha", "src/lib.rs"),
+                authority_ref: "trusted_local:test".into(),
+                simulated: true,
+            },
+        })
+        .expect("record plan");
+    store
+        .harness(HarnessCommandEnvelope {
+            command_id: "seed-plan-ready-cas".into(),
+            observed_utc: now,
+            command: HarnessCommand::TransitionOrder {
+                order_id: oid.into(),
+                expected_revision: DecimalU64::new(2),
+                expected_captain_epoch: DecimalU64::new(1),
+                event: HarnessOrderEvent::PlanReady { needs_review: true },
+            },
+        })
+        .expect("plan ready");
+
+    let before = admiral
+        .query_order(oid)
+        .expect("query")
+        .expect("order exists");
+    assert_eq!(
+        before.state,
+        admiralty_core::harness::HarnessOrderState::PlanReview
+    );
+
+    // 1. Stale expected_revision must fail WITHOUT submitting any plan tasks.
+    let stale_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v2/harness/orders/{oid}/approve"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "command_id": "cmd-approve-stale",
+                        "plan_revision": 1,
+                        "expected_revision": "999"
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("stale resp");
+    assert!(
+        stale_resp.status().is_client_error(),
+        "stale expected_revision must fail, got {}",
+        stale_resp.status()
+    );
+    let snap_after_stale = store.snapshot().expect("snap");
+    assert!(
+        snap_after_stale.projection.tasks.is_empty(),
+        "stale approval must not submit tasks into Store: {:?}",
+        snap_after_stale.projection.tasks.keys().collect::<Vec<_>>()
+    );
+    let still_review = admiral
+        .query_order(oid)
+        .expect("query")
+        .expect("order exists");
+    assert_eq!(
+        still_review.state,
+        admiralty_core::harness::HarnessOrderState::PlanReview
+    );
+
+    // 2. Current expected_revision transitions to Running AND submits plan tasks.
+    let ok_payload = json!({
+        "command_id": "cmd-approve-ok",
+        "plan_revision": 1,
+        "expected_revision": still_review.revision.get().to_string()
+    })
+    .to_string();
+    let ok_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v2/harness/orders/{oid}/approve"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ok_payload.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("ok resp");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: Value = serde_json::from_slice(
+        &to_bytes(ok_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("bytes"),
+    )
+    .expect("json");
+    assert_eq!(ok_json["duplicate"], false);
+    assert_eq!(ok_json["observed_state"], "running");
+
+    let snap_after_ok = store.snapshot().expect("snap");
+    assert_eq!(snap_after_ok.projection.tasks.len(), 1);
+
+    // 3. Exact retry with the same command_id is idempotent and does not duplicate tasks.
+    let dup_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v2/harness/orders/{oid}/approve"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ok_payload))
+                .expect("req"),
+        )
+        .await
+        .expect("dup resp");
+    assert_eq!(dup_resp.status(), StatusCode::OK);
+    let dup_json: Value = serde_json::from_slice(
+        &to_bytes(dup_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("bytes"),
+    )
+    .expect("json");
+    assert_eq!(dup_json["duplicate"], true);
+    assert_eq!(store.snapshot().expect("snap").projection.tasks.len(), 1);
+}

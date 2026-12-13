@@ -481,23 +481,11 @@ impl CaptainRunner {
         let proposal = self.load_plan(order_id, plan_revision)?;
         let lint =
             admiralty_core::harness::lint_plan(&order.spec, &proposal, &self.config.lint_policy);
-        let mut cap_seq = self
-            .captain_seq
-            .lock()
-            .map_err(|_| CaptainError::Invalid("captain_seq poisoned".into()))?;
-        submit_approved_plan_tasks(
-            &self.store,
-            &order.spec,
-            &proposal,
-            &lint.topological_order,
-            &mut cap_seq,
-            "harness:trusted_local",
-            self.config.simulated,
-        )?;
-        drop(cap_seq);
 
+        // Enforce order CAS (`expected_revision` / `captain_epoch`) and state
+        // transition before submitting plan tasks into `Store`.
         let now = self.clock.now_utc().to_rfc3339();
-        self.store.harness(HarnessCommandEnvelope {
+        let receipt = self.store.harness(HarnessCommandEnvelope {
             command_id: format!("approve-plan-{order_id}-r{plan_revision}"),
             observed_utc: now,
             command: HarnessCommand::ApprovePlan {
@@ -507,6 +495,21 @@ impl CaptainRunner {
                 expected_captain_epoch: order.captain_epoch,
             },
         })?;
+        if !receipt.duplicate {
+            let mut cap_seq = self
+                .captain_seq
+                .lock()
+                .map_err(|_| CaptainError::Invalid("captain_seq poisoned".into()))?;
+            submit_approved_plan_tasks(
+                &self.store,
+                &order.spec,
+                &proposal,
+                &lint.topological_order,
+                &mut cap_seq,
+                "harness:trusted_local",
+                self.config.simulated,
+            )?;
+        }
         self.load_order(order_id)
     }
 

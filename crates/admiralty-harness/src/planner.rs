@@ -289,16 +289,25 @@ pub fn submit_approved_plan_tasks(
     simulated: bool,
 ) -> Result<(), PlannerError> {
     let now = Utc::now().to_rfc3339();
-    // Record plan revision idempotently.
-    let _ = store.harness(HarnessCommandEnvelope {
-        command_id: format!("record-plan-{}-r{}", spec.order_id, proposal.plan_revision),
-        observed_utc: now.clone(),
-        command: HarnessCommand::RecordPlan {
-            proposal: proposal.clone(),
-            authority_ref: authority_ref.to_owned(),
-            simulated,
-        },
-    })?;
+    // Record plan revision only when it is not already persisted in `harness_plans`.
+    let already_recorded = matches!(
+        store.harness_query(admiralty_store::harness::HarnessQuery::GetPlan {
+            order_id: spec.order_id.clone(),
+            plan_revision: proposal.plan_revision,
+        })?,
+        admiralty_store::harness::HarnessQueryResult::Plan(Some(_))
+    );
+    if !already_recorded {
+        let _ = store.harness(HarnessCommandEnvelope {
+            command_id: format!("record-plan-{}-r{}", spec.order_id, proposal.plan_revision),
+            observed_utc: now.clone(),
+            command: HarnessCommand::RecordPlan {
+                proposal: proposal.clone(),
+                authority_ref: authority_ref.to_owned(),
+                simulated,
+            },
+        })?;
+    }
 
     let snapshot = store.snapshot()?;
     let by_key: BTreeMap<&str, _> = proposal.tasks.iter().map(|t| (t.key.as_str(), t)).collect();
