@@ -1,7 +1,9 @@
 use admiralty_core::{AttemptId, ProjectId, RootId, TaskId, harness::*, interfaces::DecimalU64};
 use admiralty_store::{
     Store,
-    harness::{HarnessCommand, HarnessCommandEnvelope, HarnessQuery, HarnessQueryResult},
+    harness::{
+        HarnessCommand, HarnessCommandEnvelope, HarnessQuery, HarnessQueryResult, worker_allowance,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -294,14 +296,52 @@ fn harness_commands_enforce_idempotency_cas_and_i1_i2_uniqueness() {
         started_utc: "2026-12-01T12:00:00Z".into(),
         finished_utc: None,
     };
-    store
-        .harness(env(
-            "cmd-att-1",
-            HarnessCommand::StartAttempt {
-                attempt: att1.clone(),
+    let HarnessQueryResult::Order(Some(active)) = store
+        .harness_query(HarnessQuery::GetOrder {
+            order_id: "wo-1".into(),
+        })
+        .expect("order")
+    else {
+        panic!("missing active order")
+    };
+    let reserve = |attempt, amount| HarnessCommand::ReserveWorker {
+        attempt,
+        expected_revision: active.revision.clone(),
+        expected_captain_epoch: active.captain_epoch.clone(),
+        ceiling_microusd: DecimalU64::new(amount),
+    };
+    let first = env("cmd-att-1", reserve(att1.clone(), 1_000_000));
+    assert!(!store.harness(first.clone()).expect("reserve").duplicate);
+    assert!(store.harness(first).expect("reserve replay").duplicate);
+    let mut parallel = att1.clone();
+    parallel.task_id = TaskId::new("wo-1.t2").expect("parallel task");
+    parallel.attempt_id = AttemptId::new("att-other").expect("parallel attempt");
+    assert!(
+        store
+            .harness(env("competing", reserve(parallel, 1_000_000)))
+            .is_err()
+    );
+    let settle = |amount| {
+        env(
+            "usage-att-1",
+            HarnessCommand::SettleWorker {
+                attempt_id: att1.attempt_id.clone(),
+                usage: HarnessUsageTotals {
+                    cost_known: true,
+                    cost_microusd: Some(DecimalU64::new(amount)),
+                    ..Default::default()
+                },
             },
-        ))
-        .expect("start attempt 1");
+        )
+    };
+    assert!(!store.harness(settle(750_001)).expect("settle").duplicate);
+    assert!(
+        store
+            .harness(settle(750_001))
+            .expect("settlement replay")
+            .duplicate
+    );
+    assert!(store.harness(settle(1)).is_err());
 
     let mut att2 = att1.clone();
     att2.attempt_id = AttemptId::new("att-2").expect("att2");
@@ -334,11 +374,13 @@ fn harness_commands_enforce_idempotency_cas_and_i1_i2_uniqueness() {
         ))
         .expect("reject attempt 1 on quota");
 
+    assert!(
+        store
+            .harness(env("overspend", reserve(att2.clone(), 250_000)))
+            .is_err()
+    );
     store
-        .harness(env(
-            "cmd-att-2-ok",
-            HarnessCommand::StartAttempt { attempt: att2 },
-        ))
+        .harness(env("cmd-att-2-ok", reserve(att2, 249_999)))
         .expect("attempt 2 allowed once attempt 1 is non-active");
 
     // Verify backup, reopen, and event cursoring preserve all harness rows.
@@ -369,6 +411,23 @@ fn harness_commands_enforce_idempotency_cas_and_i1_i2_uniqueness() {
         panic!("expected attempts");
     };
     assert_eq!(attempts.len(), 2);
+    assert_eq!(worker_allowance(&order, &attempts[..1]), Some(249_999));
+    assert_eq!(worker_allowance(&order, &attempts), None);
+    let mut closed = attempts.clone();
+    closed[1].state = HarnessAttemptState::Rejected;
+    assert_eq!(
+        worker_allowance(&order, &closed),
+        None,
+        "unknown spend blocks restart"
+    );
+    closed[1].usage.cost_known = true;
+    closed[1].usage.cost_microusd = Some(DecimalU64::new(249_999));
+    assert_eq!(worker_allowance(&order, &closed), None, "exactly exhausted");
+    closed[1].usage.cost_microusd = Some(DecimalU64::new(u64::MAX));
+    assert_eq!(worker_allowance(&order, &closed), None, "no wraparound");
+    let mut capped = order.clone();
+    capped.spec.budget.max_total_attempts = 1;
+    assert_eq!(worker_allowance(&capped, &attempts[..1]), None);
     assert!(!attempts[0].counted_attempt, "quota failure must not count");
     assert_eq!(attempts[1].state, HarnessAttemptState::Running);
 
