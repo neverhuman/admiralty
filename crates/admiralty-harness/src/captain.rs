@@ -9,12 +9,16 @@ use crate::{
     briefs::render_worker_brief,
     config::ProjectForge,
     decisions::{
-        CaptainDecision, DecisionJobConfig, MAX_DECISIONS_PER_TASK, run_captain_decision_job,
+        CaptainDecision, DecisionError, DecisionJobConfig, MAX_DECISIONS_PER_TASK,
+        run_captain_decision_job,
     },
     delivery::{
         DeliveryError, DeliveryOutcome, DeliveryTargetConfig, ProjectGate, deliver_order_target,
     },
-    executor::{ExecError, Executor, LocalExecutor, StartRunRequest},
+    executor::{
+        ExecError, Executor, LocalExecutor, StartRunRequest, provider_enforces_budget_cap,
+        settle_usage_for_provider,
+    },
     merge_train::{MergeOutcome, MergeTrain, MergeTrainError},
     planner::{
         PlannerConfig, PlannerError, PlannerTargetRepo, propose_plan, submit_approved_plan_tasks,
@@ -38,7 +42,7 @@ use admiralty_runtime::{
     contract_checks::CheckRunConfig,
     integration::publisher::Forge,
     models::{
-        CapacitySnapshot, FailureReason, ModelRegistry, ModelSpec, Provider, SelectionOutcome,
+        CapacitySnapshot, FailureReason, ModelRegistry, ModelSpec, SelectionOutcome,
         SelectionRequest,
     },
     providers::adapter::{PermissionProfile, ProbeReport, SessionMode},
@@ -363,9 +367,10 @@ impl CaptainRunner {
         };
 
         let outcome = match propose_plan(
+            &self.store,
             &self.executor,
             &self.wt_mgr,
-            &order.spec,
+            &order,
             &planner_targets,
             &planner_cfg,
         ) {
@@ -613,6 +618,23 @@ impl CaptainRunner {
                 }
             }
         }
+        if let HarnessQueryResult::RoleSpend(existing_role_runs) =
+            self.store.harness_query(HarnessQuery::ListRoleSpend {
+                order_id: order_id.to_owned(),
+            })?
+        {
+            let cap_prefix = format!("capdec-{order_id}-");
+            for run in existing_role_runs {
+                if run.role == HarnessRole::Captain
+                    && let Some(rest) = run.run_id.strip_prefix(&cap_prefix)
+                    && let Some((task_key, ord_str)) = rest.rsplit_once("-d")
+                    && let Ok(ord) = ord_str.parse::<u32>()
+                {
+                    let entry = decision_counts.entry(task_key.to_owned()).or_insert(0);
+                    *entry = (*entry).max(ord);
+                }
+            }
+        }
         if let HarnessQueryResult::Verdicts(verdicts) =
             self.store.harness_query(HarnessQuery::ListVerdicts {
                 order_id: Some(order_id.to_owned()),
@@ -701,8 +723,20 @@ impl CaptainRunner {
                 else {
                     return Err(CaptainError::Invalid("missing worker spend history".into()));
                 };
-                let Some(ceiling) = admiralty_store::harness::worker_allowance(&order, &prior)
+                let HarnessQueryResult::RoleSpend(role_runs) =
+                    self.store.harness_query(HarnessQuery::ListRoleSpend {
+                        order_id: order_id.to_owned(),
+                    })?
                 else {
+                    return Err(CaptainError::Invalid("missing role spend history".into()));
+                };
+                let Some(ceiling) = admiralty_store::harness::order_allowance(
+                    &order,
+                    &prior,
+                    &role_runs,
+                    HarnessRole::Worker,
+                    None,
+                ) else {
                     self.transition_order(
                         &order,
                         format!("budget-block-{order_id}-r{}", order.revision.get()),
@@ -749,10 +783,7 @@ impl CaptainRunner {
                 let probe = self.config.probes.get(&model.id).cloned().ok_or_else(|| {
                     CaptainError::Invalid(format!("missing probe report for model `{}`", model.id))
                 })?;
-                if probe.provider != model.provider
-                    || !probe.capabilities.supports_budget_cap
-                    || !matches!(model.provider, Provider::Fake | Provider::ClaudeCli)
-                {
+                if !provider_enforces_budget_cap(&model, &probe) {
                     self.transition_order(
                         &order,
                         format!("uncapped-{order_id}-r{}", order.revision.get()),
@@ -936,12 +967,7 @@ impl CaptainRunner {
                     .executor
                     .wait_for_exit(&run_id, proj.worker_deadline + Duration::from_secs(10))?;
 
-                let mut usage = exit_rec.usage.clone();
-                if model.provider == Provider::Fake && usage.cost_microusd.is_none() {
-                    // The offline test adapter launches no billable provider.
-                    usage.cost_microusd = Some(DecimalU64::new(0));
-                    usage.cost_known = true;
-                }
+                let usage = settle_usage_for_provider(&model.provider, &exit_rec.usage);
                 self.store.harness(HarnessCommandEnvelope {
                     command_id: format!("usage-{attempt_id}"),
                     observed_utc: self.clock.now_utc().to_rfc3339(),
@@ -1371,6 +1397,8 @@ impl CaptainRunner {
             }
             HarnessRetryDecision::AskCaptain | HarnessRetryDecision::NeedsAttention { .. } => {
                 // Attempt bounded read-only Captain decision job if configured and under cap.
+                let mut block_reason =
+                    format!("task `{}` exhausted retries ({reason:?})", task.key);
                 if let Some(cap_model_id) = &self.config.captain_model_id
                     && let Some(cap_model) = self
                         .config
@@ -1383,18 +1411,17 @@ impl CaptainRunner {
                 {
                     let dcount = decision_counts.entry(task.key.clone()).or_insert(0);
                     if *dcount < MAX_DECISIONS_PER_TASK {
-                        *dcount += 1;
-                        *decision_runs += 1;
-                        self.total_launches.fetch_add(1, Ordering::SeqCst);
+                        let next_dcount = *dcount + 1;
                         let proj = self.project_ctx(&task.project_id)?;
-                        if let Ok(cap_dec) = run_captain_decision_job(
+                        match run_captain_decision_job(
+                            &self.store,
                             &self.executor,
                             &lane.worktree_path,
-                            &order.order_id,
+                            order,
                             &task.key,
                             &task.objective,
                             *counted,
-                            *dcount,
+                            next_dcount,
                             None,
                             handoff,
                             &DecisionJobConfig {
@@ -1405,40 +1432,61 @@ impl CaptainRunner {
                                 deadline: Duration::from_secs(180),
                             },
                         ) {
-                            let _ = self.store.harness(HarnessCommandEnvelope {
-                                command_id: format!(
-                                    "capdec-{}-{}-d{}",
-                                    order.order_id, task.key, *dcount
-                                ),
-                                observed_utc: self.clock.now_utc().to_rfc3339(),
-                                command: HarnessCommand::RecordDecision {
-                                    decision_id: format!("dec-{}-d{}", task.key, *dcount),
-                                    order_id: order.order_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    decision_kind: "captain_exception".into(),
-                                    payload_json: serde_json::to_string(&cap_dec)
-                                        .unwrap_or_else(|_| "{}".into()),
-                                },
-                            });
-                            if let CaptainDecision::ReviseTask { extra_note, .. }
-                            | CaptainDecision::AnswerQuestion {
-                                answer: extra_note, ..
-                            } = cap_dec
-                            {
-                                self.add_task_note(&task.key, extra_note);
-                                if already_failed_in_store {
-                                    self.retry_failed_task(&order.order_id, &task_id, attempt_id)?;
-                                } else {
-                                    self.close_and_retry_task(
-                                        &order.order_id,
-                                        &task_id,
-                                        attempt_id,
-                                        "retrying with captain decision guidance",
+                            Ok(cap_dec) => {
+                                *dcount = next_dcount;
+                                *decision_runs += 1;
+                                self.total_launches.fetch_add(1, Ordering::SeqCst);
+                                let _ = self.store.harness(HarnessCommandEnvelope {
+                                    command_id: format!(
+                                        "capdec-{}-{}-d{}",
+                                        order.order_id, task.key, *dcount
+                                    ),
+                                    observed_utc: self.clock.now_utc().to_rfc3339(),
+                                    command: HarnessCommand::RecordDecision {
+                                        decision_id: format!("dec-{}-d{}", task.key, *dcount),
+                                        order_id: order.order_id.clone(),
+                                        task_id: Some(task_id.clone()),
+                                        decision_kind: "captain_exception".into(),
+                                        payload_json: serde_json::to_string(&cap_dec)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    },
+                                });
+                                if let CaptainDecision::ReviseTask { extra_note, .. }
+                                | CaptainDecision::AnswerQuestion {
+                                    answer: extra_note, ..
+                                } = cap_dec
+                                {
+                                    self.add_task_note(&task.key, extra_note);
+                                    if already_failed_in_store {
+                                        self.retry_failed_task(
+                                            &order.order_id,
+                                            &task_id,
+                                            attempt_id,
+                                        )?;
+                                    } else {
+                                        self.close_and_retry_task(
+                                            &order.order_id,
+                                            &task_id,
+                                            attempt_id,
+                                            "retrying with captain decision guidance",
+                                        )?;
+                                    }
+                                    let _ = self.wt_mgr.retire(lane, &[], &proj.snapshot_exclude);
+                                    self.update_lane_state(
+                                        lane_id,
+                                        HarnessLaneState::Abandoned,
+                                        None,
                                     )?;
+                                    return Ok(());
                                 }
-                                let _ = self.wt_mgr.retire(lane, &[], &proj.snapshot_exclude);
-                                self.update_lane_state(lane_id, HarnessLaneState::Abandoned, None)?;
-                                return Ok(());
+                            }
+                            Err(DecisionError::BudgetBlocked(msg)) => {
+                                block_reason = msg;
+                            }
+                            Err(_) => {
+                                *dcount = next_dcount;
+                                *decision_runs += 1;
+                                self.total_launches.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                     }
@@ -1452,7 +1500,7 @@ impl CaptainRunner {
                         order.revision.get()
                     ),
                     HarnessOrderEvent::Block {
-                        reason: format!("task `{}` exhausted retries ({reason:?})", task.key),
+                        reason: block_reason,
                     },
                 )?;
                 Ok(())

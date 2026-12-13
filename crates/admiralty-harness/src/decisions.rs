@@ -3,15 +3,20 @@
 
 use crate::{
     briefs::render_captain_decision_brief,
-    executor::{ExecError, Executor, LocalExecutor, StartRunRequest},
+    executor::{
+        ExecError, Executor, LocalExecutor, StartRunRequest, reserve_role_spend, settle_role_spend,
+    },
 };
 use admiralty_core::harness::{
-    HarnessAttemptVerdict, HarnessPlannedTask, HarnessRole, HarnessWorkerHandoff,
+    HarnessAttemptVerdict, HarnessOrderRecord, HarnessPlannedTask, HarnessRole,
+    HarnessWorkerHandoff,
 };
 use admiralty_runtime::{
     models::ModelSpec,
     providers::adapter::{PermissionProfile, ProbeReport, SessionMode},
 };
+use admiralty_store::{Store, StoreError};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 use thiserror::Error;
@@ -23,8 +28,12 @@ pub const MAX_DECISIONS_PER_TASK: u32 = 3;
 pub enum DecisionError {
     #[error("decision cap ({cap}) exceeded for task `{task_key}`")]
     CapExceeded { task_key: String, cap: u32 },
+    #[error("store error during captain decision: {0}")]
+    Store(#[from] StoreError),
     #[error("executor error during captain decision: {0}")]
     Exec(#[from] ExecError),
+    #[error("{0}")]
+    BudgetBlocked(String),
     #[error("invalid captain decision payload: {0}")]
     Invalid(String),
 }
@@ -67,9 +76,10 @@ pub struct DecisionJobConfig {
 /// Runs one read-only Captain decision session in `lane_path` and reads `.admiralty/out/decision.json`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_captain_decision_job(
+    store: &Store,
     executor: &LocalExecutor,
     lane_path: &Path,
-    order_id: &str,
+    order: &HarnessOrderRecord,
     task_key: &str,
     objective: &str,
     attempts_used: u32,
@@ -85,12 +95,24 @@ pub fn run_captain_decision_job(
         });
     }
 
+    let run_id = format!("capdec-{}-{task_key}-d{decision_ordinal}", order.order_id);
+    let ceiling = reserve_role_spend(
+        store,
+        order,
+        HarnessRole::Captain,
+        &run_id,
+        &config.model,
+        &config.probe,
+        None,
+        &Utc::now().to_rfc3339(),
+    )
+    .map_err(DecisionError::BudgetBlocked)?;
+
     let decision_file = lane_path.join(DECISION_OUTPUT_REL_PATH);
     let _ = fs::remove_file(&decision_file);
 
     let brief =
         render_captain_decision_brief(task_key, objective, attempts_used, last_verdict, handoff);
-    let run_id = format!("capdec-{order_id}-{task_key}-d{decision_ordinal}");
     let _handle = executor.start(StartRunRequest {
         run_id: run_id.clone(),
         role: HarnessRole::Captain,
@@ -107,7 +129,7 @@ pub fn run_captain_decision_job(
         probe: config.probe.clone(),
         output_schema_path: None,
         max_turns: Some(8),
-        max_budget_microusd: None,
+        max_budget_microusd: Some(ceiling),
         mcp_config: None,
         extra_read_dirs: Vec::new(),
         project_env: config.project_env.clone(),
@@ -116,7 +138,14 @@ pub fn run_captain_decision_job(
         stall_timeout_override: Some(Duration::from_secs(120)),
     })?;
 
-    let _exit = executor.wait_for_exit(&run_id, config.deadline + Duration::from_secs(5))?;
+    let exit = executor.wait_for_exit(&run_id, config.deadline + Duration::from_secs(5))?;
+    settle_role_spend(
+        store,
+        &run_id,
+        &config.model.provider,
+        &exit.usage,
+        &Utc::now().to_rfc3339(),
+    )?;
 
     let raw = fs::read_to_string(&decision_file).map_err(|err| {
         DecisionError::Invalid(format!(
